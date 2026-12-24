@@ -1,0 +1,8 @@
+**
+!server/app
+!server/samples
+!server/requirements.txt
+!web
+web/node_modules
+web/dist
+**/__pycache__

@@ -102,3 +102,19 @@ agenthub/agents/youtube/db
 # Mobile development
 android-sdk/ frontend/node_modules/.cache/default-development/1.pack
 frontend/node_modules/.cache/default-development/1.pack
+
+# DashGen server and web
+server/.venv/
+server/data/
+server/.env
+web/node_modules/
+web/dist/
+__pycache__/
+.pytest_cache/
+
+# Secrets and local data of the earlier app
+backend/.env
+backend/db.json
+backend/db_store.json
+backend/uploads/
+backend/eda_visualizations_output.json
