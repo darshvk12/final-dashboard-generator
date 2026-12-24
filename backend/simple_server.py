@@ -21,7 +21,7 @@ from eda import profile_basic, missing_summary, numeric_stats, correlations
 from gemini_analyzer import analyze_data
 
 # Constants
-SECRET_KEY = "your-secret-key-here"  # Change this in production
+SECRET_KEY = os.getenv("SECRET_KEY") or os.urandom(32).hex()  # Set SECRET_KEY to keep sign-ins valid after a restart
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 30
 
@@ -277,7 +277,7 @@ class UserCreate(BaseModel):
     name: str
 
 # Constants
-JWT_SECRET = "your-secret-key-change-in-production"
+JWT_SECRET = SECRET_KEY
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRATION_HOURS = 24
 
