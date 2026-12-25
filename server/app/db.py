@@ -3,14 +3,15 @@ from __future__ import annotations
 import datetime as dt
 import uuid
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, UniqueConstraint, create_engine, event
+from sqlalchemy import JSON, DateTime, ForeignKey, Integer, LargeBinary, String, UniqueConstraint, create_engine, event, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 from . import config
 
 config.DATA_DIR.mkdir(parents=True, exist_ok=True)
 SQLITE = config.DATABASE_URL.startswith("sqlite")
-engine = create_engine(config.DATABASE_URL, pool_pre_ping=True, connect_args={"check_same_thread": False, "timeout": 15} if SQLITE else {})
+engine = create_engine(config.DATABASE_URL, pool_pre_ping=True, connect_args={"check_same_thread": False, "timeout": 15} if SQLITE else
+                       {"prepare_threshold": None})  # connection poolers such as Neon's and Supabase's can't keep prepared statements
 if SQLITE:
     @event.listens_for(engine, "connect")
     def _pragmas(conn, _):
@@ -72,6 +73,21 @@ class Usage(Base):
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
     month: Mapped[str] = mapped_column(String(7))
     asks: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class DatasetFile(Base):
+    """Uploads and cleaned tables, only used when FILES_IN_DATABASE is on. No foreign key: files are saved before their dataset row."""
+    __tablename__ = "dataset_files"
+    dataset_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    name: Mapped[str] = mapped_column(String(80), primary_key=True)
+    content: Mapped[bytes] = mapped_column(LargeBinary)
+
+
+def create_tables():
+    with engine.begin() as conn:
+        if not SQLITE:  # several copies of the server can start at once
+            conn.execute(text("SELECT pg_advisory_xact_lock(724001)"))
+        Base.metadata.create_all(conn)
 
 
 def get_db():

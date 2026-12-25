@@ -11,9 +11,15 @@ import re
 import numpy as np
 import pandas as pd
 
+from .repair import look_alikes, repair
+
 NULL_TOKENS = {"", "na", "n/a", "#n/a", "nan", "null", "none", "nil", "-", "--", "?", "#value!", "#ref!",
                "#div/0!", "#name?", "#null!", "#num!", "missing", "not available"}
+# Written where a number or date should be. In a text column they stay, as they may be real labels.
+FAILED_CELLS = {"error", "unknown", "undefined", "invalid", "tbd", "tba", "pending", "#error"}
 DEFAULT_OPTIONS = {
+    "repair": True,
+    "merge_similar": False,
     "remove_duplicates": True,
     "remove_totals": True,
     "fill_text": True,          # empty categories become "Unknown"
@@ -35,6 +41,19 @@ _MONTH_NAME = re.compile(r"\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov
 _TOTAL = re.compile(r"^(grand\s+total|sub\s*-?\s*total|total|totals)\s*:?$", re.I)
 
 
+_YM = re.compile(r"^((?:19|20)\d{2})[/\-](\d{1,2})$")
+_MY = re.compile(r"^(\d{1,2})[/\-]((?:19|20)\d{2})$")
+_UNIT_NAMES = {
+    "oz": "oz ounce ounces", "g": "g gram grams gm gms", "kg": "kg kgs kilo kilos kilogram kilograms", "mg": "mg", "lb": "lb lbs pound pounds", "ton": "ton tons tonne tonnes",
+    "ml": "ml", "l": "l ltr litre litres liter liters", "mm": "mm", "cm": "cm", "km": "km kms kilometre kilometres kilometer kilometers", "mi": "mi mile miles", "ft": "ft feet foot",
+    "in": "inch inches", "sec": "s sec secs second seconds", "min": "min mins minute minutes", "hr": "h hr hrs hour hours", "day": "day days", "week": "week weeks", "month": "month months",
+    "year": "yr yrs year years", "pcs": "pc pcs piece pieces", "unit": "unit units", "kwh": "kwh", "kw": "kw", "mph": "mph", "km/h": "km/h kmh kph", "sq ft": "sqft", "gb": "gb", "mb": "mb",
+}
+_UNITS = {word: unit for unit, names in _UNIT_NAMES.items() for word in names.split()}
+_WITH_UNIT = re.compile(r"^([+-]?[\d,]*\.?\d+)(\s*)([a-z]+(?:/h)?)\b\.?(.*)$", re.I)
+_NOT_UNITS = {"st", "nd", "rd", "th", "am", "pm", "a", "p", "k", "m", "b", "mn", "bn", "mm", "cr", "lakh", "lakhs", "crore", "crores", "million", "billion", "thousand", "x", "e"} - set(_UNITS)
+
+
 def looks_like_id(name: str) -> bool:
     """'Order ID', 'orderId', 'Zip Code' are identifiers; 'Number of Orders' and 'Invoice Amount' are not."""
     words = re.findall(r"[a-z]+|\d+", re.sub(r"([a-z])([A-Z])", r"\1 \2", name).lower())
@@ -43,6 +62,45 @@ def looks_like_id(name: str) -> bool:
 
 def _samples(s: pd.Series, n: int = 3) -> str:
     return ", ".join(f"'{str(v)[:30]}'" for v in pd.unique(s)[:n])
+
+
+def _none_is_a_label(df: pd.DataFrame) -> set[str]:
+    """Columns where "None" is a real answer, as in a discount band of None, Low or High.
+
+    Some programs also write None for an empty cell. So it only counts as a label among a few repeated words,
+    in a column with no other blanks, and in a file that never uses None where a number or a name should be.
+    """
+    found: set[str] = set()
+    for c in df.columns:
+        t = df[c].map(lambda v: v.strip().casefold() if isinstance(v, str) else "" if v is None or v != v else str(v))
+        none = t == "none"
+        if not none.any():
+            continue
+        rest = t[~none]
+        words_only = len(rest) and not rest.isin(NULL_TOKENS).any() and not rest.str.contains(r"\d").any()
+        if not (words_only and 2 <= rest.nunique() <= 12 and len(rest) >= 3 * rest.nunique() and not looks_like_id(str(c))):
+            return set()
+        found.add(c)
+    return found
+
+
+def _strip_units(text: pd.Series) -> tuple[pd.Series, str | None, int]:
+    """'12 oz' to '12' when the whole column is in one unit. Returns the text, the unit and how many cells had more words after it."""
+    parts = text.astype(str).str.strip().str.extract(_WITH_UNIT)
+    has = parts[0].notna()
+    if not has.any() or (has | text.astype(str).str.strip().str.match(_NUM)).mean() < TYPE_THRESHOLD:
+        return text, None, 0
+    names = parts.loc[has, 2].str.casefold()
+    units = names.map(lambda w: _UNITS.get(w, w)).unique()
+    if len(units) != 1 or units[0] in _NOT_UNITS:
+        return text, None, 0
+    more = parts.loc[has, 3].str.strip() != ""
+    # An unfamiliar word has to be written like a unit: "37 patients", never "12B" or "100 Main Street".
+    if units[0] not in _UNIT_NAMES and (more.any() or (parts.loc[has, 1] == "").any() or len(units[0]) < 3):
+        return text, None, 0
+    if more.mean() > 0.3:
+        return text, None, 0
+    return text.where(~has, parts[0]), str(units[0]), int(more.sum())
 
 
 def _parse_number(text: pd.Series) -> tuple[pd.Series, dict]:
@@ -76,7 +134,13 @@ def _parse_number(text: pd.Series) -> tuple[pd.Series, dict]:
             info["percent"] = True
         else:
             info["mixed_percent"] = int(pct.sum())
-            out = out.where(~pct, out / 100)
+            # Is 0.09% next to 0.05 the same scale, or is 45% next to 0.4? Whichever puts the two groups closer together.
+            size = lambda v: float(np.log10(v[v != 0].abs().median())) if (v != 0).any() and v.notna().any() else np.nan  # noqa: E731
+            gap = size(out[pct & ok]) - size(out[~pct & ok])
+            if gap != gap or abs(gap - 2) < abs(gap):
+                out = out.where(~pct, out / 100)
+            else:
+                info["percent_sign_ignored"] = True
     out = out.replace([np.inf, -np.inf], np.nan)
     return out, info
 
@@ -109,6 +173,13 @@ def _parse_dates(vals: pd.Series, order: str) -> tuple[pd.Series, dict]:
         y = y.where(y >= 100, y + np.where(y < 70, 2000, 1900))
         d, m = (a, b) if use_dmy else (b, a)
         out[is_dmy] = pd.to_datetime(pd.DataFrame({"year": y, "month": m, "day": d}), errors="coerce").astype("datetime64[ns]")
+
+    ym, my = t.str.extract(_YM), t.str.extract(_MY)
+    for y, m in ((ym[0], ym[1]), (my[1], my[0])):
+        month_only = y.notna() & out.isna() & pd.to_numeric(m).between(1, 12)
+        # 2009-10, 2010-11, 2011-12 are seasons or financial years, not months.
+        if month_only.any() and not (pd.to_numeric(m[month_only]) == (pd.to_numeric(y[month_only]) + 1) % 100).all():
+            out[month_only] = pd.to_datetime(pd.DataFrame({"year": y[month_only].astype(int), "month": m[month_only].astype(int), "day": 1})).astype("datetime64[ns]")
 
     named = t.str.contains(_MONTH_NAME) & t.str.contains(r"\d") & out.isna()
     if named.any():
@@ -154,12 +225,16 @@ def clean(raw: pd.DataFrame, options: dict | None = None) -> tuple[pd.DataFrame,
 
     # 1. Trim text and recognise the many spellings of "empty".
     tokens = 0
+    labels = _none_is_a_label(df)
     for c in df.columns:
         s = df[c]
         is_str = s.map(lambda v: isinstance(v, str))
         if is_str.any():
             t = s[is_str].str.replace(r"[\s\u00a0]+", " ", regex=True).str.strip()
-            nul = t.str.casefold().isin(NULL_TOKENS)
+            nul = t.str.casefold().isin(NULL_TOKENS - {"none"} if c in labels else NULL_TOKENS)
+            once = t.str.casefold().isin({"missing", "none", "nil", "null"})
+            if once.sum() == 1 and len(t) >= 20 and t.nunique() > 0.8 * len(t):
+                nul &= ~once        # one film called "Missing" in a list of titles is a title
             tokens += int((nul & (t != "")).sum())
             s = s.copy()
             s[is_str] = t.where(~nul, None)
@@ -204,13 +279,18 @@ def clean(raw: pd.DataFrame, options: dict | None = None) -> tuple[pd.DataFrame,
             continue
 
         text = vals[~native_dates & ~native_nums].map(str)
+        failed = text.str.strip().str.casefold().isin(FAILED_CELLS)
+        judged = len(vals) - int(failed.sum())      # "ERROR" says nothing about what the column holds
+        if not judged:
+            failed, judged = failed & False, len(vals)
+        sure = text[~failed]
         # Dates
-        if native_dates.any() or (len(text) and (text.str.match(_DMY) | text.str.match(_YMD) | text.str.contains(_MONTH_NAME)).mean() > 0.6):
+        if native_dates.any() or (len(sure) and (sure.str.match(_DMY) | sure.str.match(_YMD) | sure.str.match(_YM) | sure.str.match(_MY) | sure.str.contains(_MONTH_NAME)).mean() > 0.6):
             compact = not native_dates.any() and text.str.match(r"^\d{8}$").all() and not re.search(r"date|day", c, re.I)
             if not compact:
                 parsed, info = _parse_dates(text, opts["date_order"])
                 got = int(parsed.notna().sum()) + int(native_dates.sum())
-                if got / len(vals) >= TYPE_THRESHOLD:
+                if got / judged >= TYPE_THRESHOLD:
                     col = pd.Series(pd.NaT, index=s.index, dtype="datetime64[ns]")
                     if native_dates.any():
                         col[vals.index[native_dates]] = pd.to_datetime(
@@ -236,12 +316,14 @@ def clean(raw: pd.DataFrame, options: dict | None = None) -> tuple[pd.DataFrame,
         leading_zero = bool(len(text)) and bool(text.str.match(r"^0\d+$").any())
         long_digits = bool(len(text)) and bool((plain & (text.str.len() >= 12)).any())
         if not leading_zero and not long_digits:
+            unit, extra = None, 0
             if len(text):
-                parsed, info = _parse_number(text)
+                bare, unit, extra = (text, None, 0) if looks_like_id(c) else _strip_units(sure)
+                parsed, info = _parse_number(bare.reindex(text.index).fillna(text))
             else:
                 parsed, info = pd.Series(dtype=float), {}
             got = int(parsed.notna().sum()) + int(native_nums.sum())
-            if got / len(vals) >= TYPE_THRESHOLD:
+            if got / judged >= TYPE_THRESHOLD:
                 col = pd.Series(np.nan, index=s.index, dtype=float)
                 if native_nums.any():
                     col[vals.index[native_nums]] = vals[native_nums].astype(float)
@@ -256,12 +338,16 @@ def clean(raw: pd.DataFrame, options: dict | None = None) -> tuple[pd.DataFrame,
                 if messy > 0:
                     log("numbers", c, messy, f"Converted {messy:,} formatted value(s) such as {_samples(text[~text.str.match(_NUM)], 2)} to numbers.",
                         examples=_examples(text[~text.str.match(_NUM)], parsed[~text.str.match(_NUM)], lambda v: f"{v:,.12g}"))
+                if unit:
+                    more = f" {extra:,} of them had more words after the unit, which were left out." if extra else ""
+                    log("unit", c, int(text.str.match(_WITH_UNIT).sum()), f"Every value is in the same unit ({unit}), so the numbers were kept without it.{more}", "warning" if extra else "info")
                 if len(bad):
                     log("bad_numbers", c, len(bad), f"{len(bad):,} value(s) weren't numbers and were left empty: {_samples(bad)}.", "warning")
                 if info.get("mixed_currency"):
                     log("mixed_currency", c, len(vals), f"Contains several currencies ({' '.join(info['mixed_currency'])}). Amounts were not converted, so totals mix currencies.", "warning")
                 if info.get("mixed_percent"):
-                    log("mixed_percent", c, info["mixed_percent"], "Some values have a % sign and some don't. Those with % were divided by 100.", "warning")
+                    log("mixed_percent", c, info["mixed_percent"], "Some values have a % sign and some don't. " + ("The numbers are on the same scale, so the sign was ignored."
+                        if info.get("percent_sign_ignored") else "Those with % were divided by 100."), "warning")
                 continue
 
         # Text
@@ -287,7 +373,34 @@ def clean(raw: pd.DataFrame, options: dict | None = None) -> tuple[pd.DataFrame,
         else:
             log("duplicates", None, n, f"{n:,} row(s) are identical to another row. They were kept.", "warning")
 
-    # 5. Missing values.
+    # 5. Gaps and misspellings that the other rows prove.
+    if opts["repair"]:
+        df, repairs = repair(df, types)
+        for r in repairs:
+            if r["kind"] == "restored":
+                shown = "; ".join(f"'{a}' to '{b}'" for a, b in r["examples"])
+                log("repair_letters", r["column"], r["count"], f"Restored {r['count']:,} value(s) where another character had replaced letters ({shown}).", "warning", r["examples"])
+                continue
+            by = max(r["by"], key=r["by"].get)
+            if r["kind"] == "split":
+                log("repair_split", r["column"], r["count"], f"Moved the {by} out of {r['count']:,} {r['column']} value(s) and into its own column.", examples=r["examples"])
+                continue
+            if r["kind"] == "filled":
+                log("repair_gaps", r["column"], r["count"], f"Filled {r['count']:,} empty value(s) from other rows with the same {by}, which all agree.")
+            else:
+                shown = "; ".join(f"'{a}' to '{b}'" for a, b in r["examples"])
+                log("repair_spelling", r["column"], r["count"], f"Corrected {r['count']:,} misspelt value(s) to match other rows with the same {by} ({shown}).", examples=r["examples"])
+    for c in [c for c in df.columns if types[c] == "text" and not looks_like_id(c)]:
+        near = look_alikes(df[c])
+        if near:
+            n, shown = int(df[c].isin(near).sum()), "; ".join(f"'{a}' and '{b}'" for a, b in list(near.items())[:3])
+            if opts["merge_similar"]:
+                df[c] = df[c].map(lambda v, near=near: near.get(v, v))
+                log("merge_similar", c, n, f"Merged {n:,} label(s) one letter away from a common one ({shown}).", "warning", [list(x) for x in list(near.items())[:3]])
+            else:
+                log("similar", c, n, f"Some labels may be misspelt: {shown}. They were left as they are. Turn on 'Merge look-alike labels' to combine them.", "warning")
+
+    # 6. Missing values.
     missing = {c: int(df[c].isna().sum()) for c in df.columns}
     for c, n in missing.items():
         if not n:
@@ -312,7 +425,7 @@ def clean(raw: pd.DataFrame, options: dict | None = None) -> tuple[pd.DataFrame,
         else:
             log("missing", c, n, f"{n:,} date(s) ({pct:.0%}) are empty. Those rows don't appear in time charts.", "warning" if pct > 0.05 else "info")
 
-    # 6. Flag, never change, extreme values.
+    # 7. Flag, never change, extreme values.
     for c in df.columns:
         if types[c] in ("integer", "number") and not looks_like_id(c):
             v = df[c].dropna().astype(float)
@@ -331,7 +444,8 @@ def clean(raw: pd.DataFrame, options: dict | None = None) -> tuple[pd.DataFrame,
         "options": opts, "steps": steps, "types": types, "formats": formats, "missing": missing,
         "rows_in": rows_in, "rows_out": len(df), "columns_in": cols_in, "columns_out": df.shape[1],
         # Dates are left out: reading a well-formed date isn't a correction.
-        "fixes": sum(s["count"] for s in steps if s["action"] in ("labels", "numbers", "fill_text", "fill_numbers")) + rows_in - len(df),
-        "completeness": round(1 - float(raw.map(lambda v: v is None or v != v or (isinstance(v, str) and v.strip().casefold() in NULL_TOKENS)).to_numpy().sum()) / cells, 4),
+        "fixes": sum(s["count"] for s in steps if s["action"] in ("labels", "numbers", "repair_gaps", "repair_spelling", "repair_letters", "repair_split", "merge_similar", "fill_text", "fill_numbers")) + rows_in - len(df),
+        "completeness": round(1 - float(raw.map(lambda v: v is None or v != v or (isinstance(v, str) and v.strip().casefold() in NULL_TOKENS)).to_numpy().sum()
+                                         - sum(raw[c].map(lambda v: isinstance(v, str) and v.strip().casefold() == "none").sum() for c in labels)) / cells, 4),
     }
     return df, report

@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
@@ -17,20 +17,20 @@ from sqlalchemy.orm import Session
 
 from . import ai, auth, billing, config, storage
 from .auth import current_user, month
-from .db import Base, Dataset, Usage, User, engine, get_db, new_id
+from .db import Dataset, Usage, User, create_tables, get_db, new_id
 from .engine import ask as ask_engine
 from .engine.cleaning import DEFAULT_OPTIONS, clean
 from .engine.charts import CATALOG, is_wide
 from .engine.dashboard import QUESTIONS, build_dashboard, catalogue, compute, focused, plan, read_goal, tile_title
 from .engine.insights import build_insights
 from .engine.loader import LoadError, load_table
-from .engine.model import TIME_KINDS, build_model, date_table_dax, measure_dax, prepare
+from .engine.model import labels_of, TIME_KINDS, build_model, date_table_dax, measure_dax, prepare
 from .engine.powerbi import build_zip, export_frame, measures_script
 from .engine.query import QueryError, apply_filters, clean_filters, query_dax, run, validate
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("dashgen")
-Base.metadata.create_all(engine)
+create_tables()
 app = FastAPI(title="DashGen", docs_url=None if config.PRODUCTION else "/api/docs", redoc_url=None, openapi_url=None if config.PRODUCTION else "/api/openapi.json")
 app.include_router(auth.router)
 app.include_router(billing.router)
@@ -115,6 +115,8 @@ class Patch(BaseModel):
 
 class Options(BaseModel):
     remove_duplicates: bool = True
+    repair: bool = True
+    merge_similar: bool = False
     remove_totals: bool = True
     fill_text: bool = True
     fill_numbers: str = Field("blank", pattern="^(blank|median|zero)$")
@@ -190,7 +192,7 @@ def filter_options(d: Dataset, frame) -> list[dict]:
     out = []
     for f in d.model["fields"]:
         if f["role"] == "dimension" and 2 <= f["distinct"] <= 60:
-            vals = [str(v) for v in frame[f["name"]].cat.categories]
+            vals = labels_of(frame, d.model, f["name"])
             key = (lambda v: f["order"].get(v, 99)) if f.get("order") else (lambda v: float(v) if v.lstrip("-").isdigit() else 1e9) if f.get("ordinal") else str.lower
             out.append({"column": f["name"], "values": sorted(vals, key=key)})
     return out[:8]
@@ -237,7 +239,7 @@ def health(db: Session = Depends(get_db)):
 
 @app.get("/api/site")
 def site():
-    return {"name": config.LEGAL_NAME, "email": config.SUPPORT_EMAIL, "country": config.LEGAL_COUNTRY, "ai": ai.enabled()}
+    return {"name": config.LEGAL_NAME, "email": config.SUPPORT_EMAIL, "country": config.LEGAL_COUNTRY, "ai": ai.enabled(), "ai_summary": ai.enabled() and config.GEMINI_SUMMARY}
 
 
 @app.get("/api/datasets")
@@ -340,7 +342,7 @@ def goals_save(body: Goals, d: Dataset = Depends(own), user: User = Depends(curr
 def reclean(body: Options, d: Dataset = Depends(own), user: User = Depends(current_user), db: Session = Depends(get_db)):
     auth.limiter.check(f"upload:{user.id}", 30, 600)
     try:
-        df, report, model, tiles, insights = analyse(storage.original(d.id).read_bytes(), d.filename, d.name, config.PLANS["business"]["rows"], body.model_dump(), d.report.get("goals"))
+        df, report, model, tiles, insights = analyse(storage.original(d.id), d.filename, d.name, config.PLANS["business"]["rows"], body.model_dump(), d.report.get("goals"))
     except LoadError as e:
         raise HTTPException(400, str(e)) from None
     kept = []
@@ -383,20 +385,21 @@ def count_ask(user: User, db: Session):
 @app.post("/api/datasets/{dataset_id}/ask")
 def ask(body: Ask, d: Dataset = Depends(own), user: User = Depends(current_user), db: Session = Depends(get_db)):
     auth.limiter.check(f"ask:{user.id}", 30, 60)
-    frame = frame_of(d)
+    frame, by_ai = frame_of(d), False
     try:
-        q, f = ask_engine.parse(body.question, frame, d.model)
+        q, f, extra = ask_engine.interpret(body.question, frame, d.model, called=d.name)
     except ask_engine.NotUnderstood as e:
-        guess = ai.to_query(body.question, d.model)
-        try:
-            if not guess:
-                raise QueryError("")
-            q, f = validate(d.model, guess["query"]), clean_filters(d.model, guess.get("filters"))
-        except (QueryError, AttributeError, TypeError):
+        guess = ai.read_question(body.question, frame, d.model, user.id)
+        if not guess:
             raise HTTPException(422, str(e)) from None
+        (q, f, extra), by_ai = guess, True
+    data = run(apply_filters(frame, d.model, f), d.model, q)
+    if by_ai and data.get("value") is None and not data.get("rows") and not data.get("points"):
+        raise HTTPException(422, "I read that question with AI help, but no rows match it. Try wording it another way.")
     count_ask(user, db)
-    return {"understood_as": ask_engine.describe(q, f, d.model), "title": tile_title(d.model, q), "query": q, "wide": is_wide(q), "filters": f,
-            "dax": query_dax(d.model, q, f), "data": run(apply_filters(frame, d.model, f), d.model, q)}
+    text, value = ask_engine.answer(extra, q, f, frame, d.model, data)
+    return {"answer": text, "value": value, "understood_as": ask_engine.describe(q, f, d.model), "by_ai": by_ai, "title": tile_title(d.model, q), "query": q, "wide": is_wide(q), "filters": f,
+            "dax": query_dax(d.model, q, f), "data": data}
 
 
 @app.get("/api/datasets/{dataset_id}/rows")
@@ -404,6 +407,11 @@ def rows(offset: int = 0, limit: int = 50, d: Dataset = Depends(own)):
     part = storage.load_clean(d.id, d.revision).iloc[max(0, offset): max(0, offset) + min(max(1, limit), 200)]
     text = export_frame(part, {**d.model, "date": None}).astype(object)
     return {"columns": list(part.columns), "total": d.rows, "rows": text.where(text.notna(), None).values.tolist()}
+
+
+def in_parts(data: bytes, size: int = 256 * 1024):
+    """Downloads are streamed, because Vercel refuses whole responses over 4.5 MB."""
+    return (data[i:i + size] for i in range(0, len(data), size))
 
 
 def attachment(name: str, ext: str) -> dict:
@@ -414,7 +422,7 @@ def attachment(name: str, ext: str) -> dict:
 @app.get("/api/datasets/{dataset_id}/export/csv")
 def export_csv(d: Dataset = Depends(own)):
     text = export_frame(storage.load_clean(d.id, d.revision), {**d.model, "date": None}).to_csv(index=False)
-    return Response("\ufeff" + text, media_type="text/csv; charset=utf-8", headers=attachment(d.name, " - cleaned.csv"))
+    return StreamingResponse(in_parts(("\ufeff" + text).encode()), media_type="text/csv; charset=utf-8", headers=attachment(d.name, " - cleaned.csv"))
 
 
 @app.get("/api/datasets/{dataset_id}/dax")
@@ -428,7 +436,7 @@ def export_powerbi(d: Dataset = Depends(own), user: User = Depends(current_user)
         raise HTTPException(402, "Power BI export is part of the Pro plan.")
     with _heavy:
         data = build_zip(d.name, storage.load_clean(d.id, d.revision), d.model, d.tiles)
-    return Response(data, media_type="application/zip", headers=attachment(d.name, " - Power BI.zip"))
+    return StreamingResponse(in_parts(data), media_type="application/zip", headers=attachment(d.name, " - Power BI.zip"))
 
 
 @app.post("/api/datasets/{dataset_id}/share")
