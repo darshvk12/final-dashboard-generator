@@ -64,7 +64,7 @@ def test_full_flow():
     assert c.get(f"/api/datasets/{d}/rows").json()["total"] == 36
     assert "MEASURE 'Data'[Total Sales]" in c.get(f"/api/datasets/{d}/dax").json()["script"]
     assert c.delete(f"/api/datasets/{d}").status_code == 200
-    assert not storage.folder(d).exists()
+    assert not storage.files.names(d)
 
 
 def test_everything_needs_a_login_and_ownership():
@@ -190,15 +190,17 @@ def test_delete_account_removes_files():
     d = up(c)
     assert c.post("/api/auth/delete", json={"password": "nope"}).status_code == 403
     assert c.post("/api/auth/delete", json={"password": "correct horse"}).status_code == 200
-    assert not storage.folder(d).exists()
+    assert not storage.files.names(d)
 
 
 def test_ai_answers_are_validated(monkeypatch):
     c = client()
     d = up(c)
-    monkeypatch.setattr(ai, "to_query", lambda q, m: {"query": {"chart": "bar", "measures": ["drop table"]}})
+    monkeypatch.setattr(config, "GEMINI_API_KEY", "test-key")
+    reply = lambda **r: monkeypatch.setattr(ai, "_call", lambda *a: json.dumps({"understood": True, **r}))  # noqa: E731
+    reply(chart="bar", measures=["drop table"])
     assert c.post(f"/api/datasets/{d}/ask", json={"question": "zzz qqq"}).status_code == 422
-    monkeypatch.setattr(ai, "to_query", lambda q, m: {"query": {"chart": "kpi", "measures": ["sum:Sales"]}, "filters": None})
+    reply(chart="kpi", measures=["sum:Sales"], filters=None)
     assert c.post(f"/api/datasets/{d}/ask", json={"question": "zzz qqq"}).status_code == 200
 
 
@@ -215,13 +217,13 @@ def test_powerbi_zip():
 def test_web_route_does_not_leak_files():
     c = TestClient(app)
     for p in ("/..%2f..%2fserver%2fapp%2fconfig.py", "/%2e%2e/%2e%2e/server/.env"):
-        assert "SECRET" not in c.get(p).text
+        assert "SECRET" not in c.get(p).text and "GEMINI" not in c.get(p).text
     assert c.get("/api/nope").status_code == 404
 
 
 def test_site_details_and_deleted_data_leaves_memory(monkeypatch):
     monkeypatch.setattr(config, "LEGAL_NAME", "Acme")
-    assert client().get("/api/site").json() == {"name": "Acme", "email": "", "country": "", "ai": False}
+    assert client().get("/api/site").json() == {"name": "Acme", "email": "", "country": "", "ai": False, "ai_summary": False}
     c = client()
     d = up(c)
     c.get(f"/api/datasets/{d}")

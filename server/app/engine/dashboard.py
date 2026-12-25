@@ -251,7 +251,7 @@ def read_goal(text: str, df: pd.DataFrame, model: dict) -> dict:
     asked, unread = [], []
     for clause in _clauses(text):
         try:
-            q, f = ask.parse(clause, df, model)
+            q, f = ask.parse(clause, df, model, strict=False)
         except ValueError:
             if not any(re.search(rx, clause.lower()) for *_, rx in QUESTIONS) and re.match(r"(how|which|what|where|who|when|why|show|see|compare|track)\b", clause, re.I):
                 unread.append(clause[:120])
@@ -259,7 +259,7 @@ def read_goal(text: str, df: pd.DataFrame, model: dict) -> dict:
         measures += q["measures"]
         dims += [d for d in (q["dimension"], q["series"]) if d]
         if q["dimension"] or q["grain"]:
-            asked.append({"query": q, "clause": clause[:120], "filtered": bool(f["values"] or f["from"])})
+            asked.append({"query": q, "clause": clause[:120], "filtered": bool(f["values"] or f["exclude"] or f["where"] or f["from"] or f["to"])})
     return {"questions": found, "measures": list(dict.fromkeys(measures))[:4], "dimensions": list(dict.fromkeys(dims))[:4], "asked": asked, "unread": unread}
 
 

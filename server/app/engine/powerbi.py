@@ -10,7 +10,7 @@ import zipfile
 import pandas as pd
 
 from .charts import CATALOG
-from .model import DATE_KEY, TABLE, date_table_dax, format_string, measure, measure_dax
+from .model import DATE_KEY, derived_dax, TABLE, date_table_dax, format_string, measure, measure_dax, with_column_measures
 
 _NS = uuid.UUID("6f0f5f0e-6a8b-4d0e-9d1c-0d6a4a0f7b11")
 
@@ -65,6 +65,9 @@ def _data_tmdl(model: dict, seed: str) -> str:
         if kind == "dateTime":
             lines += ["\t\tformatString: General Date" if f and f.get("has_time") else "\t\tformatString: Short Date"]
         lines += [f"\t\tlineageTag: {_id(seed, 'c', name)}", "\t\tsummarizeBy: none", f"\t\tsourceColumn: {name}", ""]
+    for f in model.get("derived_used", []):
+        kind = {"integer": "int64", "number": "double"}.get(f["type"], "string")
+        lines += [f"\tcolumn {_q(f['name'])} = {derived_dax(f)}", f"\t\tdataType: {kind}", f"\t\tlineageTag: {_id(seed, 'c', f['name'])}", "\t\tsummarizeBy: none", ""]
     mtypes = {"int64": "Int64.Type", "double": "type number", "string": "type text", "dateTime": "type datetime"}
     cols = _columns(model)
     pairs = ", ".join(f"{{{_m_text(n)}, {'type date' if n == DATE_KEY else mtypes[k]}}}" for n, k, _ in cols)
@@ -82,7 +85,7 @@ def _date_tmdl(model: dict, seed: str) -> str:
     lines = ["table Date", f"\tlineageTag: {_id(seed, 'date')}", "\tdataCategory: Time", ""]
     for name, kind, extra in (("Date", "dateTime", ["isKey", "formatString: Short Date"]), ("Year", "int64", ["formatString: 0"]), ("Quarter", "string", []),
                               ("Month Number", "int64", ["isHidden", "formatString: 0"]), ("Month", "string", ["sortByColumn: 'Month Number'"]),
-                              ("Year Month", "string", []), ("Weekday", "string", [])):
+                              ("Year Month", "string", []), ("Year Quarter", "string", []), ("Week Start", "dateTime", ["formatString: Short Date"]), ("Weekday", "string", [])):
         flags = [x for x in extra if x.startswith("is")]
         props = [x for x in extra if not x.startswith("is")]
         lines += [f"\tcolumn {_q(name)}", f"\t\tdataType: {kind}", *(f"\t\t{x}" for x in flags), *(f"\t\t{x}" for x in props if x.startswith("format")),
@@ -142,7 +145,7 @@ def _report(model: dict, tiles: list[dict], put) -> None:
     def c_field(table, col):
         return {"field": {"Column": {"Expression": {"SourceRef": {"Entity": table}}, "Property": col}}, "queryRef": f"{table}.{col}", "nativeQueryRef": col, "active": True}
 
-    grains = {"day": "Date", "month": "Year Month", "year": "Year"}
+    grains = {"day": "Date", "week": "Week Start", "quarter": "Year Quarter", "month": "Year Month", "year": "Year"}
     visuals = []
     kpis = [t for t in tiles if t["query"]["chart"] == "kpi"][:5]
     charts = [t for t in tiles if t["query"]["chart"] in VISUALS][:20]
@@ -216,6 +219,7 @@ What's inside
 
 
 def build_zip(name: str, df: pd.DataFrame, model: dict, tiles: list[dict]) -> bytes:
+    model = with_column_measures(model, [t["query"] for t in tiles])
     seed = name
     slug = re.sub(r"[^A-Za-z0-9]+", "-", name).strip("-") or "dashboard"
     buf = io.BytesIO()

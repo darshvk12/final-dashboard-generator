@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import os
+import re
 import secrets
+import tempfile
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -10,20 +12,50 @@ from dotenv import load_dotenv
 ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env")
 
-PRODUCTION = os.getenv("APP_ENV", "development") == "production"
-APP_URL = os.getenv("APP_URL", "http://localhost:5173").rstrip("/")
-DATA_DIR = Path(os.getenv("DATA_DIR", ROOT / "data"))
-DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{(DATA_DIR / 'app.db').as_posix()}")
+# Vercel sets these. "vercel dev" runs on your own computer, so it counts as development.
+VERCEL = bool(os.getenv("VERCEL")) and os.getenv("VERCEL_ENV") != "development"
+PRODUCTION = os.getenv("APP_ENV") == "production" or VERCEL
+
+
+def _app_url() -> str:
+    """The address used in reset emails and Stripe links. A preview deployment links to itself."""
+    host = os.getenv("VERCEL_PROJECT_PRODUCTION_URL" if os.getenv("VERCEL_ENV") == "production" else "VERCEL_URL") if VERCEL else ""
+    own = os.getenv("APP_URL", "")
+    if host and (not own or os.getenv("VERCEL_ENV") != "production"):
+        return f"https://{host}"
+    if VERCEL and not own:
+        raise RuntimeError("Set APP_URL to the site's https:// address, or turn on system environment variables in the Vercel project settings.")
+    return (own or "http://localhost:5173").rstrip("/")
+
+
+def _database_url() -> str:
+    url = os.getenv("DATABASE_URL", "")
+    if VERCEL and not url.startswith("postgres"):
+        raise RuntimeError("Set DATABASE_URL to a Postgres database. Vercel doesn't keep files, so accounts and dashboards would be lost.")
+    # Hosts hand out postgres:// addresses; SQLAlchemy needs the driver's name in them.
+    return re.sub(r"^postgres(ql)?://", "postgresql+psycopg://", url) or f"sqlite:///{(DATA_DIR / 'app.db').as_posix()}"
+
+
+APP_URL = _app_url()
+DATA_DIR = Path(tempfile.gettempdir()) / "dashgen" if VERCEL else Path(os.getenv("DATA_DIR") or ROOT / "data")
+DATABASE_URL = _database_url()
+# Where uploads live: on disk, or in the database on hosts that don't keep files.
+FILES_IN_DATABASE = VERCEL or os.getenv("FILES_IN_DATABASE", "") == "1"
 WEB_DIST = Path(os.getenv("WEB_DIST", ROOT.parent / "web" / "dist"))
 SESSION_DAYS = 14
-MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "50"))
+# Vercel refuses request bodies over 4.5 MB before they reach the app.
+MAX_UPLOAD_MB = min(int(os.getenv("MAX_UPLOAD_MB", "50")), 4 if VERCEL else 10_000)
 
 STRIPE_SECRET_KEY = os.getenv("STRIPE_SECRET_KEY", "")
 STRIPE_WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET", "")
 STRIPE_PRICES = {"pro": os.getenv("STRIPE_PRICE_PRO", ""), "business": os.getenv("STRIPE_PRICE_BUSINESS", "")}
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "") or os.getenv("GOOGLE_AI_KEY", "")
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-flash-latest")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "") or "gemini-3.5-flash-lite"
+# Asked when the first one is busy or over its limit.
+GEMINI_BACKUP = os.getenv("GEMINI_BACKUP", "gemini-3.6-flash")
+# The written summary sends totals and category names to Google, so it is a separate choice.
+GEMINI_SUMMARY = os.getenv("GEMINI_SUMMARY", "") == "1"
 
 SMTP_HOST = os.getenv("SMTP_HOST", "")
 SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))

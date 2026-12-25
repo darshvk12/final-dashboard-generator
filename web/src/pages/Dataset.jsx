@@ -30,7 +30,7 @@ function Ask({ d, onPin }) {
     try { const a = await api(`/datasets/${d.id}/ask`, { method: 'POST', body: { question } }); setAnswers((l) => [{ ...a, id: crypto.randomUUID(), question }, ...l]); setText(''); refresh(); } catch (e) { setError(e.message); }
     setBusy(false);
   };
-  const filtered = (a) => Object.keys(a.filters.values).length || a.filters.from;
+  const filtered = (a) => Object.keys(a.filters.values).length || Object.keys(a.filters.exclude || {}).length || a.filters.where?.length || a.filters.groups?.length || a.filters.blank?.length || Object.keys(a.filters.all || {}).length || a.filters.date || a.filters.from || a.filters.to;
   return (
     <div className="mx-auto max-w-3xl">
       <h2 className="mb-5 text-center big mt-6 text-4xl sm:text-6xl">What do you want to know?</h2>
@@ -40,7 +40,8 @@ function Ask({ d, onPin }) {
       <div className="mt-10 space-y-10">{answers.map((a) => (
         <article key={a.id}>
           <h2 className="text-xl font-bold">{a.question}</h2>
-          <p className="mt-1 mb-3 text-sm text-soft">Read as: <mark className="rounded bg-marker px-1.5 py-0.5 text-ink">{a.understood_as}</mark></p>
+          {a.answer && <p className="mt-1 text-lg">{a.answer}</p>}
+          <p className="mt-1 mb-3 text-sm text-soft">{a.by_ai ? 'Read by AI as: ' : 'Read as: '}<mark className="rounded bg-marker px-1.5 py-0.5 text-ink">{a.understood_as}</mark></p>
           {a.query.chart === 'kpi' ? <div className="max-w-xs"><Kpi tile={a} /></div> : <Tile tile={{ ...a, wide: false }} />}
           {filtered(a) ? null : <button className="link mt-3 text-sm" onClick={() => onPin({ id: a.id, title: a.title, query: a.query, wide: a.wide })}>Add to dashboard</button>}
         </article>))}</div>
@@ -85,7 +86,7 @@ function Cleaning({ d, reload }) {
       </div>
       <aside className="panel h-fit space-y-4 p-6 lg:sticky lg:top-28">
         <h2 className="text-lg font-bold">Cleaning options</h2>
-        <Tick on={o.remove_duplicates} set={(v) => setO({ ...o, remove_duplicates: v })}>Remove identical rows</Tick><Tick on={o.remove_totals} set={(v) => setO({ ...o, remove_totals: v })}>Remove total lines</Tick><Tick on={o.fill_text} set={(v) => setO({ ...o, fill_text: v })}>Label empty categories 'Unknown'</Tick>
+        <Tick on={o.remove_duplicates} set={(v) => setO({ ...o, remove_duplicates: v })}>Remove identical rows</Tick><Tick on={o.remove_totals} set={(v) => setO({ ...o, remove_totals: v })}>Remove total lines</Tick><Tick on={o.repair !== false} set={(v) => setO({ ...o, repair: v })}>Fix gaps and misspellings other rows prove</Tick><Tick on={!!o.merge_similar} set={(v) => setO({ ...o, merge_similar: v })}>Merge look-alike labels</Tick><Tick on={o.fill_text} set={(v) => setO({ ...o, fill_text: v })}>Label empty categories 'Unknown'</Tick>
         <label className="label">Empty numbers<select className="field mt-1.5 font-normal" value={o.fill_numbers} onChange={(e) => setO({ ...o, fill_numbers: e.target.value })}><option value="blank">Leave empty</option><option value="median">Fill with the median</option><option value="zero">Fill with 0</option></select></label>
         <label className="label">Date order<select className="field mt-1.5 font-normal" value={o.date_order} onChange={(e) => setO({ ...o, date_order: e.target.value })}><option value="auto">Detect</option><option value="dmy">Day first (31/12/2024)</option><option value="mdy">Month first (12/31/2024)</option></select></label>
         <button className="btn btn-main w-full" disabled={!changed || busy} onClick={run}>{busy ? 'Cleaning' : 'Clean again'}</button>

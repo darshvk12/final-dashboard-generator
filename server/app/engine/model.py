@@ -6,7 +6,9 @@ writes it as DAX, so the web dashboard and Power BI use the same formula.
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 
+import numpy as np
 import pandas as pd
 
 from .cleaning import looks_like_id
@@ -67,10 +69,15 @@ def describe_fields(df: pd.DataFrame, types: dict, formats: dict) -> list[dict]:
             else:
                 f.update(role="measure", agg="avg" if f.get("percent") or _AVG.search(w) else "sum")
         else:
+            sep = None if looks_like_id(c) or len(s) < 6 else _list_separator(s)
             if looks_like_id(c):
                 f["role"] = "id"
+            elif sep:
+                f.update(role="dimension", list=sep, distinct=int(s.astype(str).str.split(sep).explode().str.strip().nunique()))
             elif distinct > 50 and distinct / n > 0.9 or (len(s) and s.str.len().mean() > 60):
                 f["role"] = "text"
+                if len(s) and s.str.len().mean() <= 60:
+                    f["label"] = True       # names and titles: a question can ask for the top ones
             else:
                 f["role"] = "dimension"
                 order = _rank_in(s.unique()[:20], _MONTHS) if 2 < distinct <= 12 else None
@@ -79,6 +86,30 @@ def describe_fields(df: pd.DataFrame, types: dict, formats: dict) -> list[dict]:
                     f.update(ordinal=True, order=order)
         fields.append(f)
     return fields
+
+
+def split_list(cell: str, sep: str) -> list[str]:
+    """The items of a cell such as "Comedy, Drama"."""
+    return list(dict.fromkeys(p for p in (x.strip() for x in str(cell).split(sep)) if p)) or ["(blank)"]
+
+
+def _list_separator(s: pd.Series) -> str | None:
+    """The separator when cells hold lists of repeating items, as in a genre of "Comedy, Drama"."""
+    v = s.astype(str)
+    for sep in ("|", ";", ","):
+        has = v.str.contains(sep, regex=False)
+        if has.mean() < 0.02 or has.sum() < 3:
+            continue
+        parts = v.str.split(sep).map(lambda p: [x.strip() for x in p if x.strip()])
+        first, later = parts.str[0].dropna(), parts.str[1:].explode().dropna()
+        if later.empty or parts.explode().str.len().mean() > 30 or later.str.contains(r"\d").mean() > 0.2:
+            continue
+        # In a list, what comes second also comes first somewhere else. In "Austin, TX" or "Chair, Black" it doesn't.
+        lead, rest = first.value_counts(), later.value_counts()
+        either = rest[lead.reindex(rest.index).fillna(0) >= 0.05 * rest]
+        if either.sum() / len(later) >= 0.3 and len(first) + len(later) >= 1.3 * parts.explode().nunique():
+            return sep
+    return None
 
 
 def _fmt(field: dict | None, ratio=False, average=False) -> dict:
@@ -101,6 +132,9 @@ def format_string(fmt: dict) -> str:
 def build_model(df: pd.DataFrame, types: dict, formats: dict) -> dict:
     fields = describe_fields(df, types, formats)
     # When the file uses one currency, money columns without the symbol are in it too.
+    for f in fields:       # "Monthly Price (USD)"
+        if f["role"] == "measure" and not f.get("currency") and (code := re.search(r"\b(USD|EUR|GBP|INR)\b", f["name"])):
+            f["currency"] = {"USD": "$", "EUR": "\u20ac", "GBP": "\u00a3", "INR": "\u20b9"}[code[1]]
     symbols = {f["currency"] for f in fields if f.get("currency")}
     if len(symbols) == 1:
         for f in fields:
@@ -152,7 +186,8 @@ def build_model(df: pd.DataFrame, types: dict, formats: dict) -> dict:
 
     profit_f = pick(_PROFIT)
     cost_f = pick(_COST)
-    revenue_f = next((f for f in numeric if f["agg"] == "sum" and _REVENUE.search(words(f["name"])) and f is not profit_f and f is not cost_f
+    # Net sales before gross: margins and order values are worked out on what was actually earned.
+    revenue_f = next((f for f in sorted(numeric, key=lambda f: bool(re.search(r"\bgross\b", words(f["name"]), re.I))) if f["agg"] == "sum" and _REVENUE.search(words(f["name"])) and f is not profit_f and f is not cost_f
                       and not _QTY.search(words(f["name"]))), None)
     qty_f, price_f = pick(_QTY), pick(_PRICE, agg="avg")
     revenue = by_col[revenue_f["name"]] if revenue_f else None
@@ -204,21 +239,177 @@ def build_model(df: pd.DataFrame, types: dict, formats: dict) -> dict:
             if m["kind"] in TIME_KINDS:
                 m["additive"] = False
 
-    return {"fields": fields, "measures": measures, "date": date, "span": span, "rows": len(df),
+    for f in fields:       # "which patient": an ID is the only thing to call them by when the file has no names
+        who = [t for t in words(f["name"]).lower().split() if t not in ("id", "no", "number", "code", "ref", "key")]
+        if f["role"] == "id" and f["type"] == "text" and len(who) == 1 and 1 < f["distinct"] < 0.9 * len(df) and not any(x is not f and x["role"] in ("dimension", "text") and who[0] in words(x["name"]).lower().split() for x in fields):
+            f["label"] = True
+    return {"derived": derive(df, fields, date), "fields": fields, "measures": measures, "date": date, "span": span, "rows": len(df),
             "roles": {k: v["id"] if v else None for k, v in
                       dict(primary=primary, revenue=revenue, profit=profit, margin=margin, orders=orders, aov=aov,
                            quantity=by_col.get(qty_f["name"]) if qty_f else None).items()}}
 
 
+def _is_clock(s: pd.Series) -> bool:
+    v = s.dropna().astype(str)
+    return len(v) > 0 and bool(v.str.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d(:[0-5]\d)?").all())
+
+
+def derive(df: pd.DataFrame, fields: list[dict], date: str | None) -> list[dict]:
+    """Columns worked out from the dates, so questions can use weekdays, hours and the time between two dates."""
+    taken, out = {f["name"].lower() for f in fields}, []
+
+    def add(name, **kw):
+        out.append({"name": name if name.lower() not in taken else f"{name} ({kw['source']})", "missing": 0, **kw})
+
+    if date:
+        f = next(f for f in fields if f["name"] == date)
+        d = df[date].dropna()
+        for name, kind, names in (("Weekday", "weekday", _WEEKDAYS), ("Month of Year", "month", _MONTHS)):
+            add(name, derived=kind, source=date, type="text", role="dimension", ordinal=True, order={n.title(): i for i, n in enumerate(names)},
+                distinct=int((d.dt.dayofweek if kind == "weekday" else d.dt.month).nunique()))
+        clock = next((x for x in fields if x["role"] == "dimension" and x["type"] == "text" and _is_clock(df[x["name"]])), None)
+        if clock and not f.get("has_time"):       # a "Start Time" column next to a date without times
+            hours = df[clock["name"]].dropna().astype(str).str.split(":").str[0].astype(int)
+            add("Hour", derived="hour", clock=True, source=clock["name"], type="integer", role="dimension", ordinal=True, distinct=int(hours.nunique()))
+        if f.get("has_time"):
+            add("Hour", derived="hour", source=date, type="integer", role="dimension", ordinal=True, distinct=int(d.dt.hour.nunique()))
+    dates = [f for f in fields if f["role"] == "date" and not re.search(r"birth|dob|born", words(f["name"]), re.I)][:4]
+    for a in dates:
+        for b in dates:
+            gap = (df[b["name"]] - df[a["name"]]).dropna()
+            if a is b or not len(gap) or (gap < pd.Timedelta(0)).mean() > 0.02 or not (gap > pd.Timedelta(0)).any():
+                continue
+            timed = a.get("has_time") and b.get("has_time")
+            unit = "Minutes" if timed and gap.median() < pd.Timedelta(hours=3) else "Hours" if timed else "Days"
+            add(f"{unit} from {words(a['name'])} to {words(b['name'])}", derived=unit.lower(), source=a["name"], source2=b["name"], type="number", role="measure", agg="avg", distinct=int(gap.nunique()), unit={"Minutes": "min", "Hours": "hr", "Days": "day"}[unit])
+    return out
+
+
+def derived_dax(f: dict) -> str:
+    a = col_ref(f["source"])
+    if f["derived"] == "weekday":
+        return f'FORMAT ( {a}, "dddd", "en-US" )'
+    if f["derived"] == "month":
+        return f'FORMAT ( {a}, "mmmm", "en-US" )'
+    if f["derived"] == "hour":
+        return f"HOUR ( TIMEVALUE ( {a} ) )" if f.get("clock") else f"HOUR ( {a} )"
+    b = col_ref(f["source2"])
+    span = f"DATEDIFF ( {a}, {b}, DAY )" if f["derived"] == "days" else f"( {b} - {a} ) * {24 if f['derived'] == 'hours' else 1440}"
+    return f"IF ( NOT ISBLANK ( {a} ) && NOT ISBLANK ( {b} ), {span} )"
+
+
+def _derived_values(df: pd.DataFrame, f: dict) -> pd.Series:
+    d = df[f["source"]]
+    if f.get("clock"):
+        t = d.astype(str)
+        return t.where(~t.str.contains(":"), t.str.split(":").str[0].str.lstrip("0").replace("", "0")).astype("category")
+    if f["derived"] == "days":
+        return (df[f["source2"]].dt.normalize() - d.dt.normalize()).dt.days.astype("float64")
+    if f["derived"] in ("minutes", "hours"):
+        return (df[f["source2"]] - d).dt.total_seconds() / (60 if f["derived"] == "minutes" else 3600)
+    v = d.dt.day_name() if f["derived"] == "weekday" else d.dt.month_name() if f["derived"] == "month" else d.dt.hour.map(lambda h: None if pd.isna(h) else str(int(h)))
+    return v.where(d.notna(), "(blank)").astype("category")
+
+
+def follow(model: dict, date: str | None) -> list[dict]:
+    """The weekday, month and hour columns, taken from the date a question goes by instead of the main one."""
+    if not date or date == model["date"]:
+        return []
+    timed = any(f["name"] == date and f.get("has_time") for f in model["fields"])
+    return [{**f, "source": date} for f in model.get("derived", []) if f["source"] == model["date"] and (f["derived"] in ("weekday", "month") or f["derived"] == "hour" and timed)]
+
+
+def all_fields(model: dict) -> list[dict]:
+    return model["fields"] + model.get("derived", [])
+
+
+def groupable(model: dict) -> list[dict]:
+    """Every column a question can group by or filter on, including names, titles and the ones made from dates."""
+    return [f for f in all_fields(model) if (f["role"] == "dimension" and f["distinct"] > 1) or f.get("label")]
+
+
+def year_column(model: dict) -> str | None:
+    """A column of years, used for "in 1994" when the file has no dates."""
+    if model["date"]:
+        return None
+    return next((f["name"] for f in model["fields"] if f["role"] == "dimension" and f["type"] == "integer" and re.search(r"\byear\b", words(f["name"]), re.I)), None)
+
+
+def explode(df: pd.DataFrame, model: dict, column: str) -> pd.DataFrame:
+    """One row per item for a column of lists, so "Comedy, Drama" counts under both."""
+    sep = field(model, column).get("list")
+    if not sep or df.empty:
+        return df
+    lists = [split_list(c, sep) for c in df[column].cat.categories]
+    codes = df[column].cat.codes.to_numpy()
+    out = df.iloc[np.repeat(np.arange(len(df)), np.array([len(x) for x in lists])[codes])].copy()
+    out[column] = pd.Categorical([x for c in codes for x in lists[c]])
+    return out
+
+
+def labels_of(df: pd.DataFrame, model: dict, column: str) -> list[str]:
+    """The values a person can pick or name in a column."""
+    return list(_labels(tuple(df[column].cat.categories.tolist()), field(model, column).get("list")))
+
+
+@lru_cache(maxsize=128)
+def _labels(cats: tuple, sep: str | None) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(x for c in cats for x in split_list(c, sep))) if sep else tuple(str(v) for v in cats)
+
+
+COLUMN_KINDS = {"sum": "Total", "avg": "Average", "median": "Median", "max": "Largest", "min": "Smallest"}
 TIME_KINDS = ("ytd", "prev_month", "mom", "prev_year", "yoy")
 
 
 def measure(model: dict, mid: str) -> dict:
-    return next(m for m in model["measures"] if m["id"] == mid)
+    return next((m for m in model["measures"] if m["id"] == mid), None) or column_measure(model, mid)
+
+
+def column_measure(model: dict, mid: str) -> dict:
+    """An average, largest or smallest value a question asked for, which isn't among the ready-made measures."""
+    kind, _, column = mid.partition(":")
+    if kind == "per":
+        a, _, b = column.partition("|")
+        top, under = measure(model, a), measure(model, b)
+        paid = lambda m: bool(_REVENUE.search(m["name"].removeprefix("Total ")) or _COST.search(m["name"]) or _PROFIT.search(m["name"]))  # noqa: E731
+        share = paid(top) == paid(under) and (top["format"] == under["format"] and top["format"]["style"] == "currency" or top["kind"] == under["kind"] == "sum" and under["id"] != model["roles"]["quantity"])
+        short = lambda m: re.sub(r"^(Total|Sum of) ", "", m["name"])  # noqa: E731
+        each = "Row" if b == "rows" else re.sub(r" Count$", "", short(under))
+        each = re.sub(r"(?<=[^s\W])s$", "", each)
+        return {"id": mid, "name": f"{short(top)} as % of {short(under)}" if share else f"{short(top)} per {each}", "kind": "ratio", "num": a, "den": b, "additive": False,
+                "format": {"style": "percent", "decimals": 1} if share else {**top["format"], "decimals": 2}, "lower_is_better": False, "description": f"{top['name']} divided by {under['name']}."}
+    if kind == "minus":
+        a, _, b = column.partition("|")
+        top, less = measure(model, a), measure(model, b)
+        short = lambda m: re.sub(r"^(Total|Sum of) ", "", m["name"])  # noqa: E731
+        return {"id": mid, "name": f"{short(top)} minus {short(less)}", "kind": "diff", "num": a, "den": b, "additive": top["additive"] and less["additive"], "format": top["format"],
+                "lower_is_better": False, "description": f"{top['name']} minus {less['name']}."}
+    if kind == "distinct" and any(f["name"] == column for f in groupable(model)):
+        return {"id": mid, "name": f"{words(column)} Count", "kind": "distinct", "column": column, "format": {"style": "number", "decimals": 0}, "additive": False, "lower_is_better": False, "description": f"Different values in {column}."}
+    f = next((f for f in all_fields(model) if f["name"] == column and f["role"] == "measure"), None)
+    if kind not in COLUMN_KINDS or not f:
+        raise KeyError(mid)
+    title = words(column)
+    name = f"{COLUMN_KINDS[kind]} {title if title != title.lower() else title.title()}"
+    if name.lower() in {m["name"].lower() for m in model["measures"]} | {x["name"].lower() for x in model["fields"]}:
+        name += " per Row"
+    return {"id": mid, "name": name, "kind": kind, "column": column, "format": _fmt(f, average=f["type"] == "number" or kind in ("avg", "median")), "additive": kind == "sum",
+            "lower_is_better": bool(_LOWER_BETTER.search(title)), "description": f"{COLUMN_KINDS[kind]} {column}{' in a single row' if kind != 'median' else ', the middle value'}." if kind in ("max", "min", "median") else f"{'Sum' if kind == 'sum' else 'Average'} of {column} across rows."}
+
+
+def with_column_measures(model: dict, queries: list[dict]) -> dict:
+    """The model plus any such measures that these charts use, for the Power BI export."""
+    have = {m["id"] for m in model["measures"]}
+    extra = dict.fromkeys(i for q in queries for i in q["measures"] if i not in have)
+    for i in [i for i in extra if i.startswith(("per:", "minus:"))]:
+        extra = {**dict.fromkeys(x for x in i.partition(":")[2].split("|") if x not in have), **extra}
+    named = {c for q in queries for c in (q["dimension"], q["series"])} | {column_measure(model, i).get("column") for i in extra}
+    used = [f for f in model.get("derived", []) if f["name"] in named]
+    return {**model, "derived_used": used, "measures": [*model["measures"], *(column_measure(model, i) for i in extra)]}
 
 
 def field(model: dict, name: str) -> dict:
-    return next(f for f in model["fields"] if f["name"] == name)
+    return next(f for f in all_fields(model) if f["name"] == name)
 
 
 def dimensions(model: dict) -> list[dict]:
@@ -236,6 +427,8 @@ def measure_dax(model: dict, m: dict) -> str:
         return f"SUM ( {col_ref(m['column'])} )"
     if k == "avg":
         return f"AVERAGE ( {col_ref(m['column'])} )"
+    if k in ("max", "min", "median"):
+        return f"{k.upper()} ( {col_ref(m['column'])} )"
     if k == "count":
         return f"COUNTROWS ( '{TABLE}' )"
     if k == "distinct":
@@ -267,11 +460,12 @@ def date_table_dax(model: dict) -> str:
             "    \"Year\", YEAR ( [Date] ),\n    \"Quarter\", \"Q\" & QUARTER ( [Date] ),\n"
             "    \"Month Number\", MONTH ( [Date] ),\n    \"Month\", FORMAT ( [Date], \"mmm\", \"en-US\" ),\n"
             "    \"Year Month\", FORMAT ( [Date], \"yyyy-mm\", \"en-US\" ),\n"
+            "    \"Year Quarter\", YEAR ( [Date] ) & \"-Q\" & QUARTER ( [Date] ),\n    \"Week Start\", [Date] - WEEKDAY ( [Date], 2 ) + 1,\n"
             "    \"Weekday\", FORMAT ( [Date], \"ddd\", \"en-US\" )\n)")
 
 
 def numeric_columns(model: dict) -> list[str]:
-    return [f["name"] for f in model["fields"] if f["type"] in ("integer", "number")]
+    return [f["name"] for f in all_fields(model) if f["type"] in ("integer", "number")]
 
 
 def prepare(df: pd.DataFrame, model: dict) -> pd.DataFrame:
@@ -283,10 +477,17 @@ def prepare(df: pd.DataFrame, model: dict) -> pd.DataFrame:
             out[f["name"]] = s.astype("float64")
         elif f["role"] == "id":
             out[f["name"]] = s.map(lambda v: None if pd.isna(v) else str(v).casefold())
-        elif f["role"] == "dimension":
+            if f.get("label"):      # shown as first written, still counting "a1" and "A1" once
+                first = dict(zip(out[f["name"]][::-1], s[::-1].astype(str)))
+                out[f["name"]] = out[f["name"]].map(lambda v: first.get(v) if v is not None and v == v else None).astype("category")
+        elif f["role"] == "dimension" or f.get("label"):
             out[f["name"]] = s.map(lambda v: "(blank)" if pd.isna(v) else str(v)).astype("category")
         elif f["role"] == "date":
             out[f["name"]] = s
+    if "derived" not in model:      # analysed before these existed
+        model["derived"] = derive(df, model["fields"], model["date"])
+    for f in model["derived"]:
+        out[f["name"]] = _derived_values(df, f)
     return pd.DataFrame(out, index=df.index) if out else pd.DataFrame(index=df.index)
 
 

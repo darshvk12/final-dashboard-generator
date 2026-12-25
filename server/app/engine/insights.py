@@ -33,7 +33,7 @@ def build_insights(df: pd.DataFrame, model: dict, steps: list[dict]) -> list[dic
     out: list[dict] = []
     p = measure(model, model["roles"]["primary"])
     name, f = p["name"], p["format"]
-    dims = sorted(dimensions(model), key=lambda d: d["distinct"])
+    dims = sorted((d for d in dimensions(model) if not d.get("list")), key=lambda d: d["distinct"])
 
     def add(kind, title, detail, tone="neutral"):
         out.append({"kind": kind, "title": title, "detail": detail, "tone": tone})

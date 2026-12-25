@@ -6,7 +6,7 @@ import { Glyph } from './glyphs';
 import { Loading, Modal } from './ui';
 
 const TIME = ['ytd', 'prev_month', 'mom', 'prev_year', 'yoy'];
-const GRAINS = [['day', 'Day'], ['month', 'Month'], ['year', 'Year']];
+const GRAINS = [['day', 'Day'], ['week', 'Week'], ['month', 'Month'], ['quarter', 'Quarter'], ['year', 'Year']];
 
 export function Gallery({ charts, suggested = [], picked = [], onPick, all = true }) {
   const [find, setFind] = useState('');

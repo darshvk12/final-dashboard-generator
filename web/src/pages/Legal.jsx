@@ -17,7 +17,7 @@ function Page({ title, children }) {
         <h1 className="big text-5xl sm:text-6xl">{title}</h1>
         <p className="mt-2 text-sm text-soft">Last updated {UPDATED}</p>
         <div className="mt-8 space-y-4 leading-relaxed [&_h2]:pt-5 [&_h2]:text-lg [&_h2]:font-bold [&_ul]:list-disc [&_ul]:space-y-2 [&_ul]:pl-5">
-          {children({ owner: fill(site.name, 'your business name'), email, country: fill(site.country, 'your country'), ai: site.ai })}
+          {children({ owner: fill(site.name, 'your business name'), email, country: fill(site.country, 'your country'), ai: site.ai, summary: site.ai_summary })}
         </div>
       </main>
       <Footer />
@@ -60,7 +60,7 @@ export const Terms = () => (
 );
 
 export const Privacy = () => (
-  <Page title="Privacy policy">{({ owner, email, ai }) => <>
+  <Page title="Privacy policy">{({ owner, email, ai, summary }) => <>
     <p>{owner} runs DashGen AI and is responsible for your account data. This page says what we keep, why, and what you can do about it. We don't sell your data, show ads, or use your files to train AI models.</p>
     <h2>What we keep</h2>
     <ul>
@@ -78,7 +78,7 @@ export const Privacy = () => (
     <ul>
       <li><strong>Our hosting and email providers</strong>, to run the site and send password resets.</li>
       <li><strong>Stripe</strong>, if you buy a plan: your name, email and payment details.</li>
-      {ai && <li><strong>Google (Gemini)</strong>, to write a short summary of each file you upload and to read questions that our own system can't. Google receives the dataset's name, column names, date range, your question and the findings. Findings include totals and can include values from your file, such as a product or customer name. We don't send the file or its rows.</li>}
+      {ai && <li><strong>Google (Gemini)</strong>, to read questions that our own system can't. Google receives your question, the column names and the date range.{summary && <> It also writes a short summary of each file you upload. For that, Google receives the dataset's name and the findings, which include totals and can include values from your file, such as a product or customer name.</>} We don't send the file or its rows.</li>}
       <li><strong>People you give a sharing link to</strong>, who see that dashboard.</li>
       <li><strong>Authorities</strong>, when the law requires it.</li>
     </ul>

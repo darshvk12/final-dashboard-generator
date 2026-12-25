@@ -18,6 +18,7 @@ export async function api(path, { method = 'GET', body } = {}) {
   const data = res.headers.get('content-type')?.includes('json') ? await res.json() : null;
   if (!res.ok) {
     if (res.status === 401 && !path.startsWith('/auth/')) window.dispatchEvent(new Event('signed-out'));
+    if (res.status === 413 && !data) throw new ApiError('This file is too large to upload here. Try a smaller file.', 413);
     throw new ApiError(typeof data?.detail === 'string' ? data.detail : 'Something went wrong on the server. Try again.', res.status);
   }
   return data;

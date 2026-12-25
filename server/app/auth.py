@@ -50,6 +50,8 @@ limiter = RateLimit()
 
 
 def client_ip(request: Request) -> str:
+    if config.VERCEL:   # Vercel overwrites this header, so visitors can't forge it
+        return request.headers.get("x-forwarded-for", "").split(",")[0].strip() or "unknown"
     return request.client.host if request.client else "unknown"
 
 
@@ -189,9 +191,16 @@ def _send_reset(email: str, link: str):
 def forgot(body: Forgot, request: Request, tasks: BackgroundTasks, db: Session = Depends(get_db)):
     limiter.check(f"forgot:{client_ip(request)}", 5, 3600)
     u = db.scalar(select(User).where(User.email == body.email.lower()))
+    started = time.monotonic()
     if u:
         # In the fragment, so the token never reaches server logs or referrers.
-        tasks.add_task(_send_reset, u.email, f"{config.APP_URL}/reset#{_token('reset', u, dt.timedelta(hours=1))}")
+        job = (_send_reset, u.email, f"{config.APP_URL}/reset#{_token('reset', u, dt.timedelta(hours=1))}")
+        if config.VERCEL:   # work left for after the response may never run there
+            job[0](*job[1:])
+        else:
+            tasks.add_task(*job)
+    if config.VERCEL:   # the same wait either way, so timing doesn't reveal which emails have accounts
+        time.sleep(max(0, 4 - (time.monotonic() - started)))
     return {"ok": True}
 
 
