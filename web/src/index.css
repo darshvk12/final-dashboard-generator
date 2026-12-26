@@ -65,7 +65,7 @@ button:not(:disabled), [role='button'], select { cursor: pointer; }
 @keyframes grow { from { transform: scale(.86) translateY(60px); } }
 @keyframes tile { from { opacity: 0; transform: translateY(48px) scale(.97); } }
 @keyframes nudge { 50% { transform: translateY(8px); } }
-dialog[open] > div { animation: rise .35s var(--ease-settle); }
+dialog[open] { animation: rise .35s var(--ease-settle); }
 dialog::backdrop { animation: fade .3s; }
 @keyframes fade { from { opacity: 0; } }
 
