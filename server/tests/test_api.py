@@ -1,19 +1,24 @@
+import datetime as dt
 import hashlib
 import hmac
 import io
 import json
 import os
+import ssl
 import subprocess
 import sys
 import time
 import uuid
 import zipfile
 
+import openpyxl
+import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 
 from app import ai, auth, billing, config, storage
 from app.db import SessionLocal, User
+from app.engine import excel
 from app.main import app
 
 CSV = "Order Date,Region,Sales,Profit\n" + "\n".join(f"2024-{m:02d}-{d:02d},{r},{m * 10 + d},{p}" for m in range(1, 7) for d in (1, 15, 28) for r, p in (("North", 5), ("South", -3)))
@@ -71,7 +76,7 @@ def test_everything_needs_a_login_and_ownership():
     a, b = client("pro"), client("pro")
     d = up(a)
     anon = TestClient(app, headers={"X-Requested-With": "dashgen"})
-    calls = [("get", ""), ("get", "/rows"), ("get", "/dax"), ("get", "/export/csv"), ("get", "/export/powerbi"), ("post", "/dashboard"), ("post", "/query"),
+    calls = [("get", ""), ("get", "/rows"), ("get", "/dax"), ("get", "/export/csv"), ("get", "/export/excel"), ("get", "/export/powerbi"), ("post", "/dashboard"), ("post", "/query"),
              ("post", "/ask"), ("post", "/clean"), ("post", "/share"), ("delete", "/share"), ("post", "/rebuild"), ("patch", ""), ("delete", "")]
     body = {"question": "sales by region", "query": {"measures": ["rows"], "chart": "kpi"}}
     for method, path in calls:
@@ -262,3 +267,75 @@ def test_comments_are_only_loaded_for_the_table():
     assert page["columns"] == ["Date", "Region", "Comment", "Sales"] and "number 3 was late" in page["rows"][3][2]
     assert "number 79 was late" in c.get(f"/api/datasets/{d}/export/csv").text
     assert c.post(f"/api/datasets/{d}/clean", json={}).status_code == 200 and c.get(f"/api/datasets/{d}/rows").json() == page
+
+
+@pytest.mark.parametrize("port", [587, 465])
+def test_reset_email_is_sent_over_a_checked_connection(monkeypatch, port):
+    log = []
+
+    class Server:
+        def __init__(self, host, port, timeout, context=None):
+            log.append(("open", host, port, context and context.verify_mode))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def starttls(self, context):
+            log.append(("tls", context.verify_mode, context.check_hostname))
+
+        def login(self, user, password):
+            log.append(("login", user, password))
+
+        def send_message(self, m):
+            log.append(m)
+    monkeypatch.setattr(auth.smtplib, "SMTP", Server)
+    monkeypatch.setattr(auth.smtplib, "SMTP_SSL", Server)
+    for k, v in {"SMTP_HOST": "smtp.example.com", "SMTP_PORT": port, "SMTP_USER": "me@example.com", "SMTP_PASSWORD": "pw"}.items():
+        monkeypatch.setattr(config, k, v)
+    c = client()
+    for _ in range(4):
+        assert client().post("/api/auth/forgot", json={"email": c.email}).json() == {"ok": True}
+    sent = [m for m in log if not isinstance(m, tuple)]
+    assert len(sent) == 3       # the fourth is held back quietly
+    assert sent[0]["To"] == c.email and sent[0]["From"] == "DashGen AI <me@example.com>" and "/reset#" in sent[0].get_content()
+    assert log[0] == ("open", "smtp.example.com", port, ssl.CERT_REQUIRED if port == 465 else None)
+    assert port == 465 or log[1] == ("tls", ssl.CERT_REQUIRED, True)
+
+
+def test_a_broken_mail_server_is_not_shown_to_visitors(monkeypatch):
+    def down(*a, **k):
+        raise OSError("no route")
+    monkeypatch.setattr(auth.smtplib, "SMTP", down)
+    monkeypatch.setattr(config, "SMTP_HOST", "smtp.example.com")
+    c = client()
+    assert client().post("/api/auth/forgot", json={"email": c.email}).json() == {"ok": True}
+
+
+def test_cleaned_data_downloads_as_excel(monkeypatch):
+    c = client()        # on the Free plan too
+    rows = "\n".join(f'2024-01-{i % 28 + 1:02d},00{i % 7}1,{"=1+1" if i == 3 else "Fish & <chips>"},"$1,{i:03d}.50"' for i in range(60))
+    d = c.post("/api/datasets", files={"file": ("shop.csv", "Order Date,Shop Code,Note,Sales\n" + rows, "text/csv")}).json()["id"]
+    r = c.get(f"/api/datasets/{d}/export/excel")
+    assert r.status_code == 200 and r.headers["content-disposition"].endswith('- cleaned.xlsx"')
+    sheet = openpyxl.load_workbook(io.BytesIO(r.content)).active
+    table = list(sheet.iter_rows())
+    assert [x.value for x in table[0]] == ["Order Date", "Shop Code", "Note", "Sales"] and len(table) == 61
+    first = table[1]
+    assert first[0].value == dt.datetime(2024, 1, 1) and first[0].is_date and first[1].value == "0001" and first[2].value == "Fish & <chips>" and first[3].value == 1000.5
+    assert table[4][2].value == "=1+1" and table[4][2].data_type == "s"       # shown, never calculated
+    monkeypatch.setattr(excel, "MAX_CELLS", 10)
+    assert c.get(f"/api/datasets/{d}/export/excel").status_code == 413 and c.get(f"/api/datasets/{d}/export/csv").status_code == 200
+
+
+def test_excel_keeps_values_it_cannot_hold():
+    df = pd.DataFrame({"When": pd.to_datetime(pd.Series(["1850-05-01", "2024-02-03 10:30:00", None], dtype=object), format="mixed").astype("datetime64[us]"),
+                       "Big": pd.array([12345678901234567, 5, None], dtype="Int64"), "Text": ["a\x01b", "#N/A", None], "=Head": [1.5, float("nan"), float("inf")]})
+    model = {"fields": [{"name": "When", "type": "date", "has_time": True}, {"name": "Big", "type": "integer"}, {"name": "Text", "type": "text"}, {"name": "=Head", "type": "number"}]}
+    cells = list(openpyxl.load_workbook(io.BytesIO(excel.workbook(df, model))).active.iter_rows())
+    assert [x.value for x in cells[0]] == ["When", "Big", "Text", "=Head"] and cells[0][3].data_type == "s"
+    assert [x.value for x in cells[1]] == ["1850-05-01 00:00:00", "12345678901234567", "ab", 1.5]
+    assert [x.value for x in cells[2]] == [dt.datetime(2024, 2, 3, 10, 30), 5, "#N/A", None] and cells[2][2].data_type == "s"
+    assert len(cells) == 3 or all(x.value is None for x in cells[3])

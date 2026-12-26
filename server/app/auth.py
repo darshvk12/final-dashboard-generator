@@ -4,10 +4,12 @@ from __future__ import annotations
 import datetime as dt
 import logging
 import smtplib
+import ssl
 import threading
 import time
 from collections import defaultdict, deque
 from email.message import EmailMessage
+from email.utils import formataddr
 
 import bcrypt
 import jwt
@@ -175,16 +177,28 @@ def _send_reset(email: str, link: str):
             log.warning("SMTP is not configured. Password reset link (development only): %s", link)
         return
     msg = EmailMessage()
-    msg["Subject"], msg["From"], msg["To"] = "Reset your DashGen password", config.MAIL_FROM or config.SMTP_USER, email
+    msg["Subject"], msg["From"], msg["To"] = "Reset your DashGen password", config.MAIL_FROM or formataddr(("DashGen AI", config.SMTP_USER)), email
     msg.set_content(f"Open this link within one hour to choose a new password:\n\n{link}\n\nIf you didn't ask for this, ignore this email.")
     try:
-        with smtplib.SMTP(config.SMTP_HOST, config.SMTP_PORT, timeout=20) as s:
-            s.starttls()
+        safe = ssl.create_default_context()     # checks that it really is the mail server before sending the password
+        with (smtplib.SMTP_SSL(config.SMTP_HOST, config.SMTP_PORT, timeout=20, context=safe) if config.SMTP_PORT == 465
+              else smtplib.SMTP(config.SMTP_HOST, config.SMTP_PORT, timeout=20)) as s:
+            if config.SMTP_PORT != 465:
+                s.starttls(context=safe)
             if config.SMTP_USER:
                 s.login(config.SMTP_USER, config.SMTP_PASSWORD)
             s.send_message(msg)
-    except (OSError, smtplib.SMTPException):
+    except (OSError, ValueError, smtplib.SMTPException):
         log.exception("Password reset email failed")
+
+
+def _may_mail(email: str) -> bool:
+    """Three emails an hour to one address, so nobody can flood it. The page says the same either way."""
+    try:
+        limiter.check(f"forgot-mail:{email}", 3, 3600)
+    except HTTPException:
+        return False
+    return True
 
 
 @router.post("/forgot")
@@ -192,7 +206,7 @@ def forgot(body: Forgot, request: Request, tasks: BackgroundTasks, db: Session =
     limiter.check(f"forgot:{client_ip(request)}", 5, 3600)
     u = db.scalar(select(User).where(User.email == body.email.lower()))
     started = time.monotonic()
-    if u:
+    if u and _may_mail(u.email):
         # In the fragment, so the token never reaches server logs or referrers.
         job = (_send_reset, u.email, f"{config.APP_URL}/reset#{_token('reset', u, dt.timedelta(hours=1))}")
         if config.VERCEL:   # work left for after the response may never run there

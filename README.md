@@ -70,6 +70,6 @@ If you use your own domain for Supabase, add it to `connect-src` in `vercel.json
 1. Host it on Vercel (above) or with Docker: build the `Dockerfile` and mount a persistent disk at `/data`. Set `APP_URL` (https), `SECRET_KEY` and `DATABASE_URL` (Postgres). Run one instance, because rate limits are kept in memory.
 2. In Stripe, create a monthly price for Pro and one for Business. Set `STRIPE_SECRET_KEY`, `STRIPE_PRICE_PRO` and `STRIPE_PRICE_BUSINESS`, and make the `PRICE_LABEL_` settings match.
 3. Add a Stripe webhook to `https://your-domain/api/billing/webhook` for the `customer.subscription.created`, `.updated` and `.deleted` events. Put its signing secret in `STRIPE_WEBHOOK_SECRET`. Turn on the Stripe customer portal so people can cancel.
-4. Set the `SMTP_` values and `MAIL_FROM`, so password resets are sent.
+4. Set the `SMTP_` values, so password resets are sent. `server/.env.example` shows how to use Gmail, which is enough for testing. For real customers, use an email service with your own domain and put that address in `MAIL_FROM`.
 5. Set `LEGAL_NAME`, `SUPPORT_EMAIL` and `LEGAL_COUNTRY`; the app won't start in production without them. The text is in `web/src/pages/Legal.jsx`. Have a lawyer check it, especially the refund, liability and privacy parts. It promises that cancelled plans run to the end of the paid month (choose that in the Stripe portal settings) and that you email customers before price or policy changes.
 6. Buy a plan in Stripe test mode, then cancel it, before switching to live keys.

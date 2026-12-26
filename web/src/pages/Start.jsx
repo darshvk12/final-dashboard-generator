@@ -4,6 +4,7 @@ import { useNavigate, useParams } from 'react-router-dom';
 import { toast } from 'sonner';
 import { api } from '../api';
 import { Gallery } from '../ChartPicker';
+import DownloadData from '../DownloadData';
 import { short } from '../format';
 import { Loading, Problem } from '../ui';
 
@@ -37,6 +38,7 @@ export default function Start() {
   const [unread, setUnread] = useState([]);
   const [target, setTarget] = useState({ on: false, value: '', measure: '', per: 'all' });
   const [more, setMore] = useState(false);
+  const [saving, setSaving] = useState(false);
   const read = useRef(null);
   const top = useRef(null);
   const load = () => { setError(''); Promise.all([api(`/datasets/${id}`), api(`/datasets/${id}/charts`)]).then(([a, b]) => {
@@ -120,8 +122,10 @@ export default function Start() {
       <div className="mt-10 flex flex-wrap items-center gap-3 border-t border-line pt-6">
         {step > 0 && <button className="btn h-12" onClick={() => move(step - 1)}>Back</button>}
         {step < 3 ? <button className="btn btn-main h-12 px-7" disabled={busy} onClick={next}>{busy ? 'Reading' : 'Continue'}</button> : <button className="btn btn-main h-12 px-7" disabled={busy} onClick={build}>{busy ? 'Building' : 'Build my dashboard'}</button>}
-        <button className="link ml-auto text-sm" onClick={() => go(`/datasets/${id}`)}>{d.report.goals ? 'Cancel' : 'Skip and use the automatic dashboard'}</button>
+        <button className="link ml-auto text-sm" onClick={() => setSaving(true)}>Download the cleaned data</button>
+        <button className="link text-sm" onClick={() => go(`/datasets/${id}`)}>{d.report.goals ? 'Cancel' : 'Skip and use the automatic dashboard'}</button>
       </div>
+      {saving && <DownloadData d={d} onClose={() => setSaving(false)} />}
     </div>
   );
 }

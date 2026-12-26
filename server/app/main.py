@@ -22,6 +22,7 @@ from .engine import ask as ask_engine
 from .engine.cleaning import DEFAULT_OPTIONS, clean
 from .engine.charts import CATALOG, is_wide
 from .engine.dashboard import QUESTIONS, build_dashboard, catalogue, compute, focused, plan, read_goal, tile_title
+from .engine.excel import too_big, workbook
 from .engine.insights import build_insights
 from .engine.loader import FILE_TYPES, UNREADABLE, LoadError, load_table
 from .engine.model import labels_of, TIME_KINDS, build_model, date_table_dax, measure_dax, prepare, used_columns
@@ -495,6 +496,15 @@ def attachment(name: str, ext: str) -> dict:
 def export_csv(d: Dataset = Depends(own)):
     text = export_frame(storage.load_clean(d.id, d.revision), {**d.model, "date": None}).to_csv(index=False)
     return StreamingResponse(in_parts(("\ufeff" + text).encode()), media_type="text/csv; charset=utf-8", headers=attachment(d.name, " - cleaned.csv"))
+
+
+@app.get("/api/datasets/{dataset_id}/export/excel")
+def export_excel(d: Dataset = Depends(own)):
+    if too_big(d.rows, d.columns):
+        raise HTTPException(413, "This table is too large for an Excel download. Download it as CSV instead.")
+    with _heavy:
+        data = workbook(storage.load_clean(d.id, d.revision), d.model)
+    return StreamingResponse(in_parts(data), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", headers=attachment(d.name, " - cleaned.xlsx"))
 
 
 @app.get("/api/datasets/{dataset_id}/dax")

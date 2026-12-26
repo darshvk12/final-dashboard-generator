@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { toast } from 'sonner';
 import { api, download } from '../api';
+import DownloadData from '../DownloadData';
 import { Board, Filters, Insights, keep, NO_FILTERS, Tile } from '../Board';
 import ChartPicker from '../ChartPicker';
 import { Kpi } from '../charts';
@@ -61,7 +62,7 @@ function Step({ s }) {
   );
 }
 
-function Cleaning({ d, reload }) {
+function Cleaning({ d, reload, onDownload }) {
   const r = d.report;
   const [o, setO] = useState(r.options);
   const [busy, setBusy] = useState(false);
@@ -80,6 +81,7 @@ function Cleaning({ d, reload }) {
           <p><span className="big block text-4xl sm:text-5xl"><CountUp value={r.rows_out} format={whole} /></span><span className="text-sm text-soft">clean rows kept</span></p>
           <div className="min-w-44 flex-1 sm:ml-6"><p className="flex justify-between text-sm"><span className="text-soft">Cells with a value</span><b>{(r.completeness * 100).toFixed(1)}%</b></p><div className="mt-2 h-2.5 overflow-hidden rounded-full bg-tint"><div className="h-full rounded-full bg-brand" style={{ width: `${r.completeness * 100}%` }} /></div></div>
         </section>
+        <section className="flex flex-wrap items-center justify-between gap-4 rounded-3xl bg-tint p-6 sm:px-8"><div><h2 className="text-lg font-bold">Take the cleaned data with you</h2><p className="mt-0.5 text-sm text-soft">Every row, with these fixes made. Excel or CSV.</p></div><button className="btn btn-main h-11" onClick={onDownload}><Download size={16} />Download data</button></section>
         {check.length > 0 && <section className="panel px-6 pt-6 pb-2 sm:px-8"><h2 className="flex items-center gap-2.5 text-lg font-bold"><span className="flex size-7 items-center justify-center rounded-lg bg-marker"><TriangleAlert size={15} /></span>Worth a look</h2><ul className="mt-2 divide-y divide-line">{check.map((s, i) => <Step key={i} s={s} />)}</ul></section>}
         {rest.length > 0 && <section className="panel px-6 pt-6 pb-2 sm:px-8"><h2 className="flex items-center gap-2.5 text-lg font-bold"><span className="flex size-7 items-center justify-center rounded-lg bg-mint text-good"><Check size={16} /></span>Taken care of</h2><ul className="mt-2 divide-y divide-line">{rest.map((s, i) => <Step key={i} s={s} />)}</ul></section>}
         {!r.steps.length && <p className="panel p-8 text-soft">Nothing needed fixing.</p>}
@@ -117,7 +119,7 @@ function Dax({ d, get }) {
   );
 }
 
-function Rows({ d, get }) {
+function Rows({ d, onDownload }) {
   const [page, setPage] = useState(0);
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
@@ -128,7 +130,7 @@ function Rows({ d, get }) {
   return (
     <>
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3"><p className="text-sm text-soft">Rows {(page * 50 + 1).toLocaleString('en-US')} to {Math.min(data.total, page * 50 + 50).toLocaleString('en-US')} of {data.total.toLocaleString('en-US')}</p>
-        <div className="flex gap-2"><button className="btn btn-sm" disabled={!page} onClick={() => setPage(page - 1)}>Previous</button><button className="btn btn-sm" disabled={(page + 1) * 50 >= data.total} onClick={() => setPage(page + 1)}>Next</button><button className="btn btn-sm" onClick={() => get('csv', 'cleaned.csv')}><Download size={14} />Download CSV</button></div></div>
+        <div className="flex gap-2"><button className="btn btn-sm" disabled={!page} onClick={() => setPage(page - 1)}>Previous</button><button className="btn btn-sm" disabled={(page + 1) * 50 >= data.total} onClick={() => setPage(page + 1)}>Next</button><button className="btn btn-sm" onClick={onDownload}><Download size={14} />Download data</button></div></div>
       <div className="panel max-h-[70vh] overflow-auto" tabIndex={0}><table className="w-full text-sm"><thead className="sticky top-0 bg-tint"><tr>{data.columns.map((c, i) => <th key={c} className={`px-3 py-2.5 font-semibold whitespace-nowrap ${number[i] ? 'text-right' : 'text-left'}`}>{c}</th>)}</tr></thead>
         <tbody>{data.rows.map((r, i) => <tr key={i} className="border-t border-line hover:bg-wash">{r.map((v, j) => <td key={j} className={`max-w-xs truncate px-3 py-2 ${number[j] ? 'text-right tabular-nums' : ''}`}>{v === null ? <span className="text-soft">empty</span> : String(v)}</td>)}</tr>)}</tbody></table></div>
     </>
@@ -196,7 +198,7 @@ export default function Dataset() {
       <div className="wrap pt-8 sm:pt-10">
         <div className="flex flex-wrap items-end justify-between gap-5">
           <div className="enter min-w-0"><h1 className="big pb-1 text-5xl break-words sm:text-7xl">{d.name}</h1><p className="mt-3 text-soft">{d.model.span ? `${day(d.model.span.min)} to ${day(d.model.span.max)}` : `${d.columns} columns`}</p></div>
-          <div className="no-print flex gap-2"><button className="btn h-11" onClick={() => { const wait = tab === 'dashboard' ? 0 : 1800; setTab('dashboard'); setTimeout(() => window.print(), wait); }}><Printer size={16} />Print or PDF</button><button className="btn btn-main h-11" onClick={() => setOpen('share')}><Link2 size={16} />Share</button></div>
+          <div className="no-print flex flex-wrap gap-2"><button className="btn h-11" onClick={() => setOpen('download')}><Download size={16} />Download data</button><button className="btn h-11" onClick={() => { const wait = tab === 'dashboard' ? 0 : 1800; setTab('dashboard'); setTimeout(() => window.print(), wait); }}><Printer size={16} />Print or PDF</button><button className="btn btn-main h-11" onClick={() => setOpen('share')}><Link2 size={16} />Share</button></div>
         </div>
       </div>
       <div className="no-print sticky top-0 z-30 mt-6 bg-wash/90 py-3 backdrop-blur">
@@ -216,11 +218,12 @@ export default function Dataset() {
         <Board path={`/datasets/${id}/dashboard`} version={version} filters={filters} onTiles={save} onEdit={setOpen} />
       </>}
       {tab === 'ask' && <Ask d={d} onPin={pin} />}
-      {tab === 'cleaning' && <Cleaning key={version} d={d} reload={load} />}
+      {tab === 'cleaning' && <Cleaning key={version} d={d} reload={load} onDownload={() => setOpen('download')} />}
       {tab === 'dax' && <Dax d={d} get={get} />}
-      {tab === 'rows' && <Rows d={d} get={get} />}
+      {tab === 'rows' && <Rows d={d} onDownload={() => setOpen('download')} />}
       </div>
       {(open === 'add' || open.query) && <ChartPicker d={d} tile={open.query ? open : null} onSave={add} onClose={() => setOpen('')} />}
+      {open === 'download' && <DownloadData d={d} onClose={() => setOpen('')} />}
       {open === 'share' && <Share d={d} setD={setD} onClose={() => setOpen('')} />}
       {open === 'rebuild' && <Modal title="Rebuild the dashboard?" onClose={() => setOpen('')}><p className="text-sm">This replaces your current charts, including any you added, with {d.report.goals ? 'a new set built from your answers' : 'the automatic ones'}.</p><div className="mt-6 flex flex-wrap justify-end gap-3"><button className="btn" onClick={() => setOpen('')}>Keep mine</button>{d.report.goals && <button className="btn" onClick={() => { setOpen(''); rebuild(true); }}>Use the automatic one</button>}<button className="btn btn-main" onClick={() => { setOpen(''); rebuild(false); }}>Rebuild</button></div></Modal>}
     </>

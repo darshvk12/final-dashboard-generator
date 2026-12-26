@@ -73,9 +73,11 @@ GEMINI_BACKUP = os.getenv("GEMINI_BACKUP", "gemini-3.6-flash")
 GEMINI_SUMMARY = os.getenv("GEMINI_SUMMARY", "") == "1"
 
 SMTP_HOST = os.getenv("SMTP_HOST", "")
-SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
-SMTP_USER = os.getenv("SMTP_USER", "")
+SMTP_PORT = int(os.getenv("SMTP_PORT", "") or "587")
+SMTP_USER = os.getenv("SMTP_USER", "").strip()
 SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "")
+if SMTP_HOST == "smtp.gmail.com":       # Google shows app passwords in groups, with spaces that aren't part of them
+    SMTP_PASSWORD = "".join(SMTP_PASSWORD.split())
 MAIL_FROM = os.getenv("MAIL_FROM", "")
 
 # Shown on the terms and privacy pages.
