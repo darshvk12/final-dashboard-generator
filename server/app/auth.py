@@ -223,10 +223,11 @@ def delete_account(body: Delete, response: Response, user: User = Depends(curren
         raise HTTPException(403, "Password is incorrect.")
     if user.stripe_subscription:
         raise HTTPException(409, "Cancel your subscription under Manage billing first, then delete the account.")
-    ids = db.scalars(select(Dataset.id).where(Dataset.user_id == user.id)).all()
+    ids, user_id = db.scalars(select(Dataset.id).where(Dataset.user_id == user.id)).all(), user.id
     db.delete(user)
     db.commit()
     for i in ids:
         storage.delete(i)
+    storage.forget_uploads(user_id)
     response.delete_cookie(COOKIE, path="/")
     return {"ok": True}

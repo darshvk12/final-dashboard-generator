@@ -8,6 +8,9 @@ import zipfile
 
 import pandas as pd
 
+TEXT_TYPES, SHEET_TYPES = (".csv", ".txt", ".tsv"), (".xlsx", ".xlsm")
+FILE_TYPES = TEXT_TYPES + SHEET_TYPES
+UNREADABLE = "Upload a CSV or XLSX file. Older .xls files need to be saved as .xlsx first."
 MAX_COLUMNS = 200
 MAX_UNZIPPED = 400 * 1024 * 1024
 
@@ -111,16 +114,16 @@ def load_table(content: bytes, filename: str, max_rows: int = 1_000_000) -> tupl
         raise LoadError("The file is empty.")
     notes: list[dict] = []
     name = filename.lower()
-    if name.endswith(".csv") or name.endswith(".txt") or name.endswith(".tsv"):
+    if name.endswith(TEXT_TYPES):
         rows = _read_csv(content, max_rows)
-    elif name.endswith(".xlsx") or name.endswith(".xlsm"):
+    elif name.endswith(SHEET_TYPES):
         rows, sheet, sheets = _read_xlsx(content, max_rows)
         if len(sheets) > 1:
             others = ", ".join(s for s in sheets if s != sheet)
             notes.append({"action": "sheet", "column": None, "count": 1, "level": "warning",
                           "detail": f"Used sheet '{sheet}', the one with the most data. Not used: {others}."})
     else:
-        raise LoadError("Upload a CSV or XLSX file. Older .xls files need to be saved as .xlsx first.")
+        raise LoadError(UNREADABLE)
     if not rows:
         raise LoadError("The file has no data in it.")
 

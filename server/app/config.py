@@ -39,12 +39,27 @@ def _database_url() -> str:
 APP_URL = _app_url()
 DATA_DIR = Path(tempfile.gettempdir()) / "dashgen" if VERCEL else Path(os.getenv("DATA_DIR") or ROOT / "data")
 DATABASE_URL = _database_url()
-# Where uploads live: on disk, or in the database on hosts that don't keep files.
+# With Supabase, files go in a private bucket and the browser sends uploads straight to it.
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+SUPABASE_SECRET_KEY = os.getenv("SUPABASE_SECRET_KEY", "").strip()
+SUPABASE_BUCKET = os.getenv("SUPABASE_BUCKET", "") or "dashgen-files"
+if bool(SUPABASE_URL) != bool(SUPABASE_SECRET_KEY):
+    raise RuntimeError("Set both SUPABASE_URL and SUPABASE_SECRET_KEY, or neither.")
+if SUPABASE_URL and not re.fullmatch(r"https://[\w.-]+(:\d+)?|http://(localhost|127\.0\.0\.1)(:\d+)?", SUPABASE_URL):
+    raise RuntimeError("SUPABASE_URL should look like https://your-project.supabase.co, with nothing after it.")
+if SUPABASE_SECRET_KEY.startswith("sb_publishable_"):
+    raise RuntimeError("SUPABASE_SECRET_KEY holds the publishable key. Use the secret key, which starts with sb_secret_.")
+if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]", SUPABASE_BUCKET):
+    raise RuntimeError("SUPABASE_BUCKET can only have small letters, digits and hyphens.")
+# Without Supabase, uploads live on disk, or in the database on hosts that don't keep files.
 FILES_IN_DATABASE = VERCEL or os.getenv("FILES_IN_DATABASE", "") == "1"
 WEB_DIST = Path(os.getenv("WEB_DIST", ROOT.parent / "web" / "dist"))
 SESSION_DAYS = 14
-# Vercel refuses request bodies over 4.5 MB before they reach the app.
-MAX_UPLOAD_MB = min(int(os.getenv("MAX_UPLOAD_MB", "50")), 4 if VERCEL else 10_000)
+MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "") or "50")
+# The part that passes through this server. Vercel refuses request bodies over 4.5 MB before they reach the app.
+MAX_REQUEST_MB = min(MAX_UPLOAD_MB, 4) if VERCEL else MAX_UPLOAD_MB
+if not SUPABASE_URL:
+    MAX_UPLOAD_MB = MAX_REQUEST_MB
 
 STRIPE_SECRET_KEY = os.getenv("STRIPE_SECRET_KEY", "")
 STRIPE_WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET", "")

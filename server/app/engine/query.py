@@ -242,6 +242,13 @@ def time_key(df: pd.DataFrame, model: dict, grain: str) -> pd.Series:
 
 
 def _label(d: pd.Series, grain: str) -> pd.Series:
+    """The period each date falls in. Worked out once per day, as many rows share one."""
+    codes, days = pd.factorize(d.dt.normalize())
+    labels = _label_days(pd.Series(days), grain)
+    return pd.Series(labels.array.take(codes, allow_fill=True), index=d.index, name=d.name)
+
+
+def _label_days(d: pd.Series, grain: str) -> pd.Series:
     if grain == "quarter":
         return (d.dt.year.astype("Int64").astype(str) + "-Q" + d.dt.quarter.astype("Int64").astype(str)).where(d.notna())
     if grain == "week":         # weeks start on Monday and carry its date

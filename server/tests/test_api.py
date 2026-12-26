@@ -227,9 +227,9 @@ def test_site_details_and_deleted_data_leaves_memory(monkeypatch):
     c = client()
     d = up(c)
     c.get(f"/api/datasets/{d}")
-    assert storage.load_clean.cache_info().currsize
+    assert any(k[0] == d for k in storage.memory.held)
     c.delete(f"/api/datasets/{d}")
-    assert not storage.load_clean.cache_info().currsize
+    assert not any(k[0] == d for k in storage.memory.held)
 
 
 def test_production_needs_legal_details():
@@ -237,3 +237,28 @@ def test_production_needs_legal_details():
     run = lambda **kw: subprocess.run([sys.executable, "-c", "import app.config"], env={**env, **kw}, cwd=config.ROOT, capture_output=True, text=True)
     assert "LEGAL_NAME" in run().stderr
     assert run(LEGAL_NAME="Acme", SUPPORT_EMAIL="help@example.com", LEGAL_COUNTRY="India").returncode == 0
+
+
+def test_opening_right_after_an_upload_reads_nothing_back(monkeypatch):
+    c = client()
+    d = up(c)
+    real = storage.files.read
+    monkeypatch.setattr(storage.files, "read", lambda *a: pytest.fail("read a file"))
+    now = [c.get(f"/api/datasets/{d}").json(), c.post(f"/api/datasets/{d}/dashboard", json={}).json()]
+    monkeypatch.setattr(storage.files, "read", real)
+    storage.memory.forget()
+    assert now == [c.get(f"/api/datasets/{d}").json(), c.post(f"/api/datasets/{d}/dashboard", json={}).json()]
+
+
+def test_comments_are_only_loaded_for_the_table():
+    """Long text is stored apart from what the charts use."""
+    c = client()
+    d = up(c, "Date,Region,Comment,Sales\n" + "\n".join(f"2024-{i % 12 + 1:02d}-05,{'NS'[i % 2]},the customer said number {i} was late and asked for a refund or a new one as soon as possible,{i}" for i in range(80)))
+    assert any(n.endswith(".later.csv.gz") for n in storage.files.names(d))
+    storage.memory.forget()
+    board = c.post(f"/api/datasets/{d}/dashboard", json={}).json()
+    assert board["tiles"] and not any(t["error"] for t in board["tiles"])
+    page = c.get(f"/api/datasets/{d}/rows").json()
+    assert page["columns"] == ["Date", "Region", "Comment", "Sales"] and "number 3 was late" in page["rows"][3][2]
+    assert "number 79 was late" in c.get(f"/api/datasets/{d}/export/csv").text
+    assert c.post(f"/api/datasets/{d}/clean", json={}).status_code == 200 and c.get(f"/api/datasets/{d}/rows").json() == page

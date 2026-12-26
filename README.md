@@ -43,16 +43,27 @@ Copy `server/.env.example` to `server/.env`. Every setting is explained there. N
 
 `vercel.json` deploys two services on one domain: `server` answers `/api/...` and `web` answers everything else. The browser calls the server at `/api`, so the services need no bindings.
 
-1. Create a Postgres database, for example with Neon or Supabase from the Vercel Marketplace.
-2. Import the repository in Vercel and add these environment variables: `DATABASE_URL`, `SECRET_KEY`, `LEGAL_NAME`, `SUPPORT_EMAIL` and `LEGAL_COUNTRY`. The server won't start without them. Give preview deployments their own database.
+1. Create a Supabase project just for this app (see below). Any other Postgres also works, without the larger uploads.
+2. Import the repository in Vercel and add these environment variables: `DATABASE_URL`, `SECRET_KEY`, `LEGAL_NAME`, `SUPPORT_EMAIL` and `LEGAL_COUNTRY`. The server won't start without them. For Supabase, also add `SUPABASE_URL` and `SUPABASE_SECRET_KEY`. Give preview deployments their own database.
 3. In the project's environment variable settings, keep access to system environment variables turned on.
 4. Follow steps 2 to 6 below. Set `APP_URL` if the site's address isn't the one Vercel shows for production.
 
 What's different on Vercel:
 
-- Uploads can be up to 4 MB, because Vercel refuses larger requests.
-- Uploaded files are kept in Postgres, because Vercel doesn't keep files on disk.
+- Vercel refuses requests over 4.5 MB. With Supabase, the browser sends the file straight to Supabase instead, up to `MAX_UPLOAD_MB` (50). Without it, uploads stop at 4 MB.
+- Vercel doesn't keep files on disk. They are kept in Supabase Storage, or in Postgres without it.
 - Rate limits are counted separately in each running copy of the server, so they are looser. Add a Vercel Firewall rate limit for `/api/auth/`.
+
+### Supabase
+
+1. Create a project in a region near your Vercel functions, and save the database password.
+2. Under **Connect**, copy the **Transaction pooler** string (port 6543) and put your password in it. This is `DATABASE_URL`.
+3. Under **Settings > API Keys**, copy the project URL to `SUPABASE_URL` and the secret key (`sb_secret_...`) to `SUPABASE_SECRET_KEY`. Only the server may have the secret key.
+4. With those two also in `server/.env`, run `python -m app.storage` in `server`. It creates the private bucket `dashgen-files` with the upload limit, and sends a test file.
+
+The app creates its tables when it first starts, with row level security on, so Supabase's own data API can't read them. Each upload address takes one file, and only the person who asked for it can turn it into a dataset. Files from uploads nobody finished are removed after three hours, the next time someone uploads.
+
+If you use your own domain for Supabase, add it to `connect-src` in `vercel.json`.
 
 ## Before you launch
 

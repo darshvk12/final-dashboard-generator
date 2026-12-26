@@ -76,7 +76,7 @@ export const Privacy = () => (
     <p>If a file you upload contains personal data, you decide why it is used and we process it only for you, to provide the service. Remove names and other details you don't need before you upload.</p>
     <h2>Who else receives data</h2>
     <ul>
-      <li><strong>Our hosting and email providers</strong>, to run the site and send password resets.</li>
+      <li><strong>Our hosting, storage and email providers</strong>, to run the site, keep your account and files, and send password resets.</li>
       <li><strong>Stripe</strong>, if you buy a plan: your name, email and payment details.</li>
       {ai && <li><strong>Google (Gemini)</strong>, to read questions that our own system can't. Google receives your question, the column names and the date range.{summary && <> It also writes a short summary of each file you upload. For that, Google receives the dataset's name and the findings, which include totals and can include values from your file, such as a product or customer name.</>} We don't send the file or its rows.</li>}
       <li><strong>People you give a sharing link to</strong>, who see that dashboard.</li>

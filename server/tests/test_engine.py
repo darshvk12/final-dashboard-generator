@@ -1,8 +1,10 @@
+import datetime as dt
+
 import numpy as np
 import pandas as pd
 import pytest
 
-from app.engine import ask, shapes
+from app.engine import ask, cleaning, shapes
 from app.engine.ask import NotUnderstood, parse
 from app.engine.cleaning import clean, looks_like_id
 from app.engine.dashboard import build_dashboard, compute
@@ -554,3 +556,41 @@ def test_weekdays_and_months_follow_the_date_asked_about():
     assert "COLUMN 'Data'[Weekday] = FORMAT ( 'Data'[Check-in Date]" in query_dax(m, q, f)
     q, f, _ = ask.interpret("cost per click by room", frame, m)
     assert measure(m, q["measures"][0])["name"] == "Spend per Click" and measure(m, q["measures"][0])["format"]["style"] != "percent"
+
+
+@pytest.mark.parametrize("cell", ["0001-01-01", "9999-12-31", "31 Dec 9999", dt.datetime(9999, 12, 31), dt.date(1, 1, 1)])
+def test_a_date_too_far_away_is_left_empty(cell):
+    """Many systems write 0001-01-01 or 9999-12-31 for "no date". One such cell used to stop the whole file."""
+    near = [f"2024-01-{i % 28 + 1:02d}" if isinstance(cell, str) else dt.datetime(2024, 1, i % 28 + 1) for i in range(40)]
+    df, rep = clean(pd.DataFrame({"End": pd.Series([*near, cell], dtype=object), "n": range(41)}))
+    assert rep["types"]["End"] == "date" and df["End"].isna().tolist() == [False] * 40 + [True]
+    assert "bad_dates" in actions(rep)
+
+
+def test_mixed_cells_never_stop_a_file():
+    dates = pd.Series([1.5, 2, 3] * 20 + [dt.datetime(2024, 1, 5)], dtype=object)
+    df, rep = clean(pd.DataFrame({"Amount": dates, "n": range(61)}))
+    assert len(df) == 61
+    answers = pd.Series(["yes", "no", float("nan"), "Yes"] * 10, dtype=object)
+    df, _ = clean(pd.DataFrame({"Paid": answers, "n": range(40)}))
+    assert set(df["Paid"]) == {"Yes", "No", "Unknown"}
+
+
+def test_cleaning_works_once_per_distinct_value():
+    """A big file mostly repeats itself. Going through every cell again for each check made large uploads time out."""
+    n = 60_000
+    raw = pd.DataFrame({"Date": [f"{i % 28 + 1:02d}/{i % 12 + 1:02d}/2024" for i in range(n)], "Region": ["North", "south ", "South", "South"] * (n // 4),
+                        "Sales": [f"${i % 900:,}.50" for i in range(n)], "n": range(n)}, dtype=object)
+    seen = []
+    real = cleaning._CURRENCY
+    class Spy:  # noqa: E306
+        def sub(self, *a):
+            seen.append(1)
+            return real.sub(*a)
+    cleaning._CURRENCY = Spy()
+    try:
+        df, _ = clean(raw)
+    finally:
+        cleaning._CURRENCY = real
+    assert df["Sales"].sum() == sum(i % 900 + .5 for i in range(n)) and set(df["Region"]) == {"North", "South"}
+    assert len(seen) < 5_000

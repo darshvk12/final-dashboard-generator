@@ -23,8 +23,8 @@ from .engine.cleaning import DEFAULT_OPTIONS, clean
 from .engine.charts import CATALOG, is_wide
 from .engine.dashboard import QUESTIONS, build_dashboard, catalogue, compute, focused, plan, read_goal, tile_title
 from .engine.insights import build_insights
-from .engine.loader import LoadError, load_table
-from .engine.model import labels_of, TIME_KINDS, build_model, date_table_dax, measure_dax, prepare
+from .engine.loader import FILE_TYPES, UNREADABLE, LoadError, load_table
+from .engine.model import labels_of, TIME_KINDS, build_model, date_table_dax, measure_dax, prepare, used_columns
 from .engine.powerbi import build_zip, export_frame, measures_script
 from .engine.query import QueryError, apply_filters, clean_filters, query_dax, run, validate
 
@@ -44,8 +44,8 @@ async def protect(request: Request, call_next):
     if request.method not in ("GET", "HEAD", "OPTIONS") and request.url.path != "/api/billing/webhook" and request.headers.get("x-requested-with") != "dashgen":
         return JSONResponse({"detail": "Request blocked."}, 403)
     size = request.headers.get("content-length", "")
-    if size.isdigit() and int(size) > (config.MAX_UPLOAD_MB + 1) * 1024 * 1024:
-        return JSONResponse({"detail": f"Files can be up to {config.MAX_UPLOAD_MB} MB."}, 413)
+    if size.isdigit() and int(size) > (config.MAX_REQUEST_MB + 1) * 1024 * 1024:
+        return JSONResponse({"detail": f"Files can be up to {config.MAX_REQUEST_MB} MB."}, 413)
     r = await call_next(request)
     r.headers["X-Content-Type-Options"] = "nosniff"
     r.headers["X-Frame-Options"] = "DENY"
@@ -53,7 +53,7 @@ async def protect(request: Request, call_next):
     if request.url.path.startswith("/api/") and request.url.path != "/api/docs":
         r.headers["Cache-Control"] = "no-store"
     if config.PRODUCTION:
-        r.headers["Content-Security-Policy"] = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; frame-ancestors 'none'; base-uri 'self'"
+        r.headers["Content-Security-Policy"] = f"default-src 'self'; connect-src 'self' {config.SUPABASE_URL}; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; frame-ancestors 'none'; base-uri 'self'"
         r.headers["Strict-Transport-Security"] = "max-age=31536000"
     return r
 
@@ -67,6 +67,20 @@ async def invalid(_, e: RequestValidationError):
 @app.exception_handler(QueryError)
 async def bad_query(_, e: QueryError):
     return JSONResponse({"detail": str(e)}, 400)
+
+
+@app.exception_handler(storage.StorageError)
+async def storage_down(_, e: storage.StorageError):
+    return JSONResponse({"detail": str(e)}, 503)
+
+
+class NewUpload(BaseModel):
+    filename: str = Field(max_length=255)
+    size: int = Field(ge=0)
+
+
+class Finished(BaseModel):
+    filename: str = Field(max_length=255)
 
 
 class Target(BaseModel):
@@ -179,7 +193,15 @@ def preview(frame, model: dict, tiles: list[dict]) -> dict | None:
 
 
 def frame_of(d: Dataset):
-    return prepare(storage.load_clean(d.id, d.revision), d.model)
+    if "derived" not in d.model:        # analysed before these existed; prepare adds them to the model
+        return prepare(storage.load_used(d.id, d.revision), d.model)
+    return storage.memory.get((d.id, d.revision, "frame"), lambda: prepare(storage.load_used(d.id, d.revision), d.model))
+
+
+def keep_table(dataset_id: str, revision: str, df, report: dict, model: dict):
+    """Store a cleaned table and have it ready, as the dashboard opens straight after."""
+    table = storage.save_clean(dataset_id, revision, df, report["types"], used_columns(model))
+    storage.memory.put((dataset_id, revision, "frame"), prepare(table, model))
 
 
 def brief(d: Dataset) -> dict:
@@ -210,19 +232,26 @@ def render(d: Dataset, filters: dict) -> dict:
     return {"tiles": compute(sub, d.model, d.tiles, f), "rows": len(sub), "total_rows": d.rows}
 
 
-def ingest(content: bytes, filename: str, name: str, user: User, db: Session) -> dict:
+def check_room(user: User, db: Session) -> dict:
     limits = config.PLANS[user.plan]
     if db.scalar(select(func.count()).select_from(Dataset).where(Dataset.user_id == user.id)) >= limits["datasets"]:
         raise HTTPException(402, f"Your {limits['name']} plan holds {limits['datasets']} datasets. Delete one or upgrade to add more.")
+    return limits
+
+
+def ingest(content: bytes, filename: str, name: str, user: User, db: Session, stored: str | None = None) -> dict:
+    """`stored` is the dataset id under which the original is already in storage."""
+    limits = check_room(user, db)
     try:
         df, report, model, tiles, insights = analyse(content, filename, name, limits["rows"], dict(DEFAULT_OPTIONS))
     except LoadError as e:
         raise HTTPException(400, str(e)) from None
-    d = Dataset(id=new_id(), user_id=user.id, name=name[:200], filename=filename[:255], rows=len(df), columns=df.shape[1], report=report, model=model,
+    d = Dataset(id=stored or new_id(), user_id=user.id, name=name[:200], filename=filename[:255], rows=len(df), columns=df.shape[1], report=report, model=model,
                 tiles=tiles, insights=insights, revision=new_id(), summary=ai.summarise(name, insights))
     try:
-        storage.save_original(d.id, content, Path(filename).suffix.lower())
-        storage.save_clean(d.id, d.revision, df, report["types"])
+        if not stored:
+            storage.save_original(d.id, content, Path(filename).suffix.lower())
+        keep_table(d.id, d.revision, df, report, model)
         db.add(d)
         db.commit()
     except Exception:
@@ -250,12 +279,55 @@ def datasets(user: User = Depends(current_user), db: Session = Depends(get_db)):
 @app.post("/api/datasets")
 def upload(file: UploadFile = File(...), user: User = Depends(current_user), db: Session = Depends(get_db)):
     auth.limiter.check(f"upload:{user.id}", 30, 600)
-    limit = config.MAX_UPLOAD_MB * 1024 * 1024
+    limit = config.MAX_REQUEST_MB * 1024 * 1024
     content = file.file.read(limit + 1)
     if len(content) > limit:
+        raise HTTPException(413, f"Files can be up to {config.MAX_REQUEST_MB} MB.")
+    filename = base_name(file.filename)
+    return ingest(content, filename, title_of(filename), user, db)
+
+
+def base_name(filename: str | None) -> str:
+    return Path((filename or "data.csv").replace("\\", "/")).name
+
+
+def title_of(filename: str) -> str:
+    return Path(filename).stem.replace("_", " ").strip() or "Dataset"
+
+
+@app.post("/api/uploads")
+def start_upload(body: NewUpload, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """Where the browser should send a file: an address in Supabase, or nothing when it should post it to /api/datasets."""
+    if body.size > config.MAX_UPLOAD_MB * 1024 * 1024:
         raise HTTPException(413, f"Files can be up to {config.MAX_UPLOAD_MB} MB.")
-    filename = Path((file.filename or "data.csv").replace("\\", "/")).name
-    return ingest(content, filename, Path(filename).stem.replace("_", " ").strip() or "Dataset", user, db)
+    if not config.SUPABASE_URL:
+        return {"url": None}
+    auth.limiter.check(f"upload:{user.id}", 30, 600)
+    ext = Path(base_name(body.filename)).suffix.lower()
+    if ext not in FILE_TYPES:
+        raise HTTPException(400, UNREADABLE)
+    check_room(user, db)
+    storage.tidy()
+    folder, url = storage.start_upload(user.id, ext)
+    return {"id": folder, "url": url}
+
+
+@app.post("/api/uploads/{folder}/finish")
+def finish_upload(folder: str, body: Finished, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    ext = storage.claim_upload(folder, user.id)
+    if not ext:
+        raise HTTPException(404, "This upload has ended. Choose the file again.")
+    filename = Path(base_name(body.filename)).stem + ext
+    try:
+        content = storage.files.read(folder, f"original{ext}")
+        if len(content) > config.MAX_UPLOAD_MB * 1024 * 1024:
+            raise HTTPException(413, f"Files can be up to {config.MAX_UPLOAD_MB} MB.")
+        return ingest(content, filename, title_of(filename), user, db, stored=folder)
+    except FileNotFoundError:
+        raise HTTPException(400, "The file didn't arrive. Choose it again.") from None
+    except Exception:
+        storage.delete(folder)
+        raise
 
 
 @app.post("/api/datasets/sample")
@@ -352,7 +424,7 @@ def reclean(body: Options, d: Dataset = Depends(own), user: User = Depends(curre
         except QueryError:
             pass
     rev = new_id()
-    storage.save_clean(d.id, rev, df, report["types"])
+    keep_table(d.id, rev, df, report, model)
     d.report, d.model, d.tiles, d.insights, d.revision, d.rows, d.columns = report, model, kept or tiles, insights, rev, len(df), df.shape[1]
     d.summary = ai.summarise(d.name, insights)
     db.commit()

@@ -468,10 +468,17 @@ def numeric_columns(model: dict) -> list[str]:
     return [f["name"] for f in all_fields(model) if f["type"] in ("integer", "number")]
 
 
+def used_columns(model: dict) -> list[str]:
+    """The columns prepare reads. The rest is long text, shown only in the table itself."""
+    return [f["name"] for f in model["fields"] if f["role"] != "text" or f.get("label")]
+
+
 def prepare(df: pd.DataFrame, model: dict) -> pd.DataFrame:
     """Frame used for calculations: float measures, text dimensions."""
-    out = {}
+    out, used = {}, set(used_columns(model))
     for f in model["fields"]:
+        if f["name"] not in used:
+            continue
         s = df[f["name"]]
         if f["role"] in ("measure", "ignore"):
             out[f["name"]] = s.astype("float64")

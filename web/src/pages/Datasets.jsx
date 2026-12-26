@@ -2,7 +2,7 @@ import { Link2, Trash2, Upload } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { toast } from 'sonner';
-import { api } from '../api';
+import { api, upload } from '../api';
 import Cells from '../Cells';
 import { Mini } from '../charts';
 import { quiet } from '../motion';
@@ -49,11 +49,11 @@ export default function Datasets() {
   const load = useCallback(() => { setError(''); api('/datasets').then(setList, (e) => setError(e.message)); }, []);
   useEffect(load, [load]);
 
-  const send = async (path, body, name) => {
+  const send = async (name, start) => {
     setResult(null); setBusy(name);
-    try { setResult(await api(path, { method: 'POST', body })); } catch (e) { toast.error(e.message, { duration: 8000 }); setBusy(''); }
+    try { setResult(await start()); } catch (e) { toast.error(e.message, { duration: 8000 }); setBusy(''); }
   };
-  const pick = (file) => { if (!file || busy) return; const f = new FormData(); f.append('file', file); send('/datasets', f, file.name); };
+  const pick = (file) => { if (!file || busy) return; send(file.name, () => upload(file)); };
   const remove = async () => {
     const d = removing;
     setRemoving(null);
@@ -72,7 +72,7 @@ export default function Datasets() {
           <div className="picked max-w-xl p-6 sm:p-8">
             <h1 className="big text-4xl sm:text-5xl">{over ? 'Let go' : first ? 'Start with a file' : 'Drop in a file'}</h1>
             <p className="mt-3 text-soft">CSV or Excel, up to {n(user.limits.rows)} rows. One table per file, with column headers.</p>
-            <div className="mt-6 flex flex-wrap gap-3"><button className="btn btn-main h-12 px-6" onClick={() => input.current.click()}><Upload size={17} />Choose file</button><button className="btn h-12" onClick={() => send('/datasets/sample', undefined, 'the sample file')}>Use sample data</button></div>
+            <div className="mt-6 flex flex-wrap gap-3"><button className="btn btn-main h-12 px-6" onClick={() => input.current.click()}><Upload size={17} />Choose file</button><button className="btn h-12" onClick={() => send('the sample file', () => api('/datasets/sample', { method: 'POST' }))}>Use sample data</button></div>
             <input ref={input} type="file" accept=".csv,.tsv,.txt,.xlsx,.xlsm" className="hidden" aria-label="Choose file" onChange={(e) => { pick(e.target.files[0]); e.target.value = ''; }} />
           </div>
         </div>

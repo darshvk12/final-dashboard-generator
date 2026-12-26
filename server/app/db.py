@@ -3,7 +3,7 @@ from __future__ import annotations
 import datetime as dt
 import uuid
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Integer, LargeBinary, String, UniqueConstraint, create_engine, event, text
+from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, LargeBinary, String, UniqueConstraint, create_engine, event, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 from . import config
@@ -83,11 +83,28 @@ class DatasetFile(Base):
     content: Mapped[bytes] = mapped_column(LargeBinary)
 
 
+class StoredFolder(Base):
+    """A folder in Supabase that may hold files no dataset uses: uploads in progress, and deletions to try again. See storage.tidy."""
+    __tablename__ = "stored_folders"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)  # the dataset's id
+    user_id: Mapped[str] = mapped_column(String(32), index=True, default="")  # no foreign key: it outlives the account
+    ext: Mapped[str] = mapped_column(String(10), default="")
+    used: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime, default=now, index=True)
+
+
 def create_tables():
     with engine.begin() as conn:
         if not SQLITE:  # several copies of the server can start at once
             conn.execute(text("SELECT pg_advisory_xact_lock(724001)"))
         Base.metadata.create_all(conn)
+        if not SQLITE:
+            # Supabase can publish every table in the public schema through its own API. Row level security with no
+            # policies closes that door; this app connects as the tables' owner, which it doesn't affect.
+            open_tables = conn.scalars(text("SELECT relname FROM pg_class WHERE relnamespace = current_schema()::regnamespace AND relkind = 'r' "
+                                            "AND NOT relrowsecurity AND pg_get_userbyid(relowner) = current_user")).all()
+            for name in set(open_tables) & set(Base.metadata.tables):
+                conn.execute(text(f'ALTER TABLE "{name}" ENABLE ROW LEVEL SECURITY'))
 
 
 def get_db():
